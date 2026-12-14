@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Режим перегляду інтерфейсу (`--preview`): нічого не записуємо на диск.
+/// UI preview mode (`--preview`): nothing is written to disk.
 pub static READ_ONLY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -15,7 +15,7 @@ pub struct Settings {
     pub mode: BoostMode,
     pub start_with_windows: bool,
     pub show_osd: bool,
-    /// Зріз низьких для малих динаміків (ноутбук): звільняє запас під гучність.
+    /// Bass cut for small (laptop) speakers: frees headroom for loudness.
     pub small_speakers: bool,
     pub hotkey_up: String,
     pub hotkey_down: String,
@@ -66,7 +66,7 @@ impl Settings {
     }
 }
 
-/// Автозапуск трей-програми (HKCU\...\Run) — вказує на поточний exe.
+/// Tray app autostart (HKCU\...\Run) — points to the current exe.
 pub fn apply_autostart(on: bool) -> std::io::Result<()> {
     use winreg::enums::*;
     let (key, _) = winreg::RegKey::predef(HKEY_CURRENT_USER)

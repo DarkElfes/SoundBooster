@@ -1,6 +1,6 @@
-//! Ядро бустера: підсилення 1x..10x + lookahead-лімітер з hold, компресор «вгору», м'який кліпер, HPF.
-//! Працює і в трей-програмі (тести), і (як порт на C++) всередині audiodg.exe (APO).
-//! Будь-яка зміна алгоритму має бути продубльована в `apo-cpp/SoundBoosterApo.cpp`.
+//! Booster core: 1x..10x gain + lookahead limiter with hold, upward compressor, soft clipper, HPF.
+//! Runs both in the tray app (tests) and (as a C++ port) inside audiodg.exe (APO).
+//! Any algorithm change must be mirrored in `apo-cpp/SoundBoosterApo.cpp`.
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum BoostMode {
-    /// Підсилення + lookahead-лімітер (чистий звук без кліпінгу).
+    /// Gain + lookahead limiter (clean sound, no clipping).
     Limiter,
-    /// RMS-компресор + лімітер + м'який кліпер — максимальна гучність.
+    /// RMS compressor + limiter + soft clipper — maximum loudness.
     SuperBoost,
-    /// Просте множення з жорстким обрізанням (може хрипіти).
+    /// Plain multiplication with hard clipping (may distort).
     Raw,
 }
 
@@ -21,17 +21,17 @@ impl BoostMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            BoostMode::Limiter => "Чистий",
+            BoostMode::Limiter => "Clean",
             BoostMode::SuperBoost => "Super Boost",
-            BoostMode::Raw => "Без захисту",
+            BoostMode::Raw => "Unprotected",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            BoostMode::Limiter => "Підсилення + лімітер, без спотворень",
-            BoostMode::SuperBoost => "Компресор + м'який кліпер: максимум гучності",
-            BoostMode::Raw => "Пряме множення, на гучному хрипить",
+            BoostMode::Limiter => "Gain + limiter, no distortion",
+            BoostMode::SuperBoost => "Compressor + soft clipper: maximum loudness",
+            BoostMode::Raw => "Plain gain, distorts on loud audio",
         }
     }
 
@@ -44,10 +44,10 @@ impl BoostMode {
     }
 }
 
-/// Біти `Params::flags`.
+/// Bits of `Params::flags`.
 pub mod flags {
-    /// Зрізати низькі частоти (< ~120 Гц), які малі динаміки ноутбука все одно не відтворюють,
-    /// але які «з'їдають» запас по амплітуді. Звільнене місце віддається гучності.
+    /// Cut low frequencies (< ~120 Hz) that small laptop speakers can't reproduce anyway
+    /// but that "eat" amplitude headroom. The freed room goes to loudness.
     pub const SMALL_SPEAKERS: u32 = 1;
 }
 
@@ -64,29 +64,29 @@ impl AtomicF32 {
     }
 }
 
-/// Параметри, спільні для трей-програми і APO в audiodg.exe.
-/// Лежить у спільній пам'яті, тому `repr(C)`, лише атомарні поля,
-/// і **нульові байти = безпечні значення** (100%, увімкнено, чистий режим, без флагів).
-/// Розкладка має збігатися зі `struct Params` у `apo-cpp/SoundBoosterApo.cpp`.
+/// Parameters shared by the tray app and the APO in audiodg.exe.
+/// Lives in shared memory, hence `repr(C)`, atomic fields only,
+/// and **zero bytes = safe values** (100%, enabled, clean mode, no flags).
+/// The layout must match `struct Params` in `apo-cpp/SoundBoosterApo.cpp`.
 #[repr(C)]
 #[derive(Default)]
 pub struct Params {
-    /// Рівень у відсотках; 0 трактується як 100.
+    /// Level in percent; 0 is treated as 100.
     boost_percent: AtomicU32,
-    /// 0 = увімкнено.
+    /// 0 = enabled.
     disabled: AtomicU32,
     mode: AtomicU32,
-    /// Пік на виході за останній буфер (0..1) — для індикатора.
+    /// Output peak over the last buffer (0..1) — for the meter.
     pub meter_peak: AtomicF32,
-    /// Наскільки лімітер зменшив сигнал, дБ (0 = не працює).
+    /// How much the limiter reduced the signal, dB (0 = idle).
     pub meter_gr_db: AtomicF32,
-    /// Біти `flags::*` (займає колишнє вирівнювання перед u64, розмір структури не змінився).
+    /// `flags::*` bits (uses former padding before the u64, struct size unchanged).
     flags: AtomicU32,
-    /// Лічильник викликів обробки — зростає, поки звук іде через APO.
+    /// Processing call counter — grows while audio flows through the APO.
     pub heartbeat: AtomicU64,
-    /// Скільки екземплярів APO зараз обробляють звук.
+    /// How many APO instances are processing audio right now.
     pub instances: AtomicU32,
-    /// Діагностичні лічильники APO (див. `booster_core::diag`).
+    /// APO diagnostic counters (see `booster_core::diag`).
     pub diag: [AtomicU32; 15],
 }
 
@@ -122,7 +122,7 @@ impl Params {
     }
 }
 
-/// Звідки процесор бере параметри: власна копія або спільна пам'ять.
+/// Where the processor takes parameters from: its own copy or shared memory.
 pub enum ParamsRef {
     Owned(Arc<Params>),
     Shared(&'static Params),
@@ -138,40 +138,40 @@ impl std::ops::Deref for ParamsRef {
     }
 }
 
-/// Стеля виходу, ~ -0.26 dBFS.
+/// Output ceiling, ~ -0.26 dBFS.
 pub const CEILING: f32 = 0.97;
 
-// --- лімітер (усі режими, крім «Без захисту»)
-/// Тримання коефіцієнта після піку: довше за півперіод баса (≥ 45 Гц), тож лімітер
-/// не модулює саму хвилю (інакше — хрип на басі).
+// --- limiter (all modes except "Unprotected")
+/// Gain hold after a peak: longer than half a bass period (≥ 45 Hz), so the limiter
+/// doesn't modulate the waveform itself (otherwise bass distorts).
 const HOLD_MS: f32 = 10.0;
 const RELEASE_MS: f32 = 80.0;
 
-// --- Super Boost, крок 1: компресор «вгору» (лише підтягує тихе, гучне не чіпає)
-/// RMS-рівень (після підсилення), до якого підтягуються тихі місця.
+// --- Super Boost, step 1: upward compressor (only lifts quiet parts, leaves loud ones alone)
+/// RMS level (after gain) that quiet parts are lifted towards.
 const UP_TARGET_DB: f32 = -16.0;
-/// Частка «недобору» до цілі, яку компенсуємо (0.5 = ratio 2:1 вгору).
+/// Fraction of the shortfall to the target that is compensated (0.5 = 2:1 upward ratio).
 const UP_AMOUNT: f32 = 0.5;
 const UP_MAX_DB: f32 = 12.0;
-/// Нижче цього рівня — тиша/шум, не підсилюємо.
+/// Below this level it's silence/noise — don't boost.
 const UP_GATE_DB: f32 = -60.0;
 
-// --- Super Boost, крок 2: лімітер пропускає піки до +N дБ над стелею, а м'який кліпер
-// заокруглює їх. Пік-лімітер не може зробити гучний трек гучнішим за його «вбудований»
-// crest-фактор (~+3 дБ); заокруглення верхівок хвилі — єдиний спосіб піти далі.
+// --- Super Boost, step 2: the limiter lets peaks through up to +N dB over the ceiling, and the soft clipper
+// rounds them off. A peak limiter can't make a loud track louder than its built-in
+// crest factor (~+3 dB); rounding off the waveform tops is the only way to go further.
 const CLIP_HEADROOM_DB: f32 = 4.0;
-/// Частка стелі, до якої кліпер лінійний.
+/// Fraction of the ceiling up to which the clipper is linear.
 const CLIP_KNEE: f32 = 0.85;
 
-/// Зріз для «малих динаміків».
+/// Cutoff for "small speakers".
 const HPF_HZ: f32 = 120.0;
 
 fn coef(sr: f32, ms: f32) -> f32 {
     (-1.0 / (sr * ms / 1000.0)).exp()
 }
 
-/// М'яке обмеження: лінійно до `CLIP_KNEE`·стеля, далі tanh-коліно, що прямує до стелі
-/// (неперервна перша похідна — значно менше різких гармонік, ніж у жорсткого обрізання).
+/// Soft limiting: linear up to `CLIP_KNEE`·ceiling, then a tanh knee approaching the ceiling
+/// (continuous first derivative — far fewer harsh harmonics than hard clipping).
 #[inline]
 pub fn soft_clip(x: f32) -> f32 {
     let u = x.abs() / CEILING;
@@ -183,7 +183,7 @@ pub fn soft_clip(x: f32) -> f32 {
     (y * CEILING).copysign(x)
 }
 
-/// Підсилення компресора «вгору», дБ (≥ 0) для RMS-рівня `level_db`.
+/// Upward compressor gain, dB (≥ 0) for RMS level `level_db`.
 #[inline]
 fn upward_db(level_db: f32) -> f32 {
     if level_db < UP_GATE_DB {
@@ -193,17 +193,17 @@ fn upward_db(level_db: f32) -> f32 {
     }
 }
 
-/// Сигнал затримується на 5 мс, а коефіцієнт лімітера встигає плавно зменшитись
-/// ще ДО того, як пік дійде до виходу, — тому підсилення до 1000% не хрипить.
+/// The signal is delayed by 5 ms, so the limiter gain has time to ramp down smoothly
+/// BEFORE the peak reaches the output — that's why even 1000% doesn't distort.
 pub struct BoostProcessor {
     params: ParamsRef,
     ch: usize,
     look: usize,
-    /// Вікно ковзного мінімуму: lookahead + hold (кадрів).
+    /// Sliding-minimum window: lookahead + hold (frames).
     window: u64,
     delay: Vec<f32>,
     d_pos: usize,
-    // монотонна черга для ковзного мінімуму потрібного коефіцієнта
+    // monotonic queue for the sliding minimum of the required gain
     dq_val: Vec<f32>,
     dq_idx: Vec<u64>,
     dq_head: usize,
@@ -213,9 +213,9 @@ pub struct BoostProcessor {
     smooth_gain: f32,
     up_ms: f32,
     up_gain: f32,
-    /// High-pass біквад: b0, b1, b2, a1, a2.
+    /// High-pass biquad: b0, b1, b2, a1, a2.
     hp: [f32; 5],
-    /// Стан фільтра на канал: x1, x2, y1, y2.
+    /// Per-channel filter state: x1, x2, y1, y2.
     hp_state: Vec<[f32; 4]>,
     attack: f32,
     release: f32,
@@ -234,7 +234,7 @@ impl BoostProcessor {
         let ch = channels.max(1);
         let look = ((sample_rate.max(8000) * Self::LOOKAHEAD_MS / 1000) as usize).max(1);
         let window = look + (sr * HOLD_MS / 1000.0) as usize;
-        // Butterworth high-pass 2-го порядку (RBJ cookbook, Q = 1/√2)
+        // 2nd-order Butterworth high-pass (RBJ cookbook, Q = 1/√2)
         let w0 = 2.0 * std::f32::consts::PI * HPF_HZ / sr;
         let alpha = w0.sin() * std::f32::consts::FRAC_1_SQRT_2;
         let cw = w0.cos();
@@ -272,7 +272,7 @@ impl BoostProcessor {
         &self.params
     }
 
-    /// Скидає внутрішній стан (лінія затримки, огинаючі, фільтр).
+    /// Resets internal state (delay line, envelopes, filter).
     pub fn reset(&mut self) {
         self.delay.fill(0.0);
         self.d_pos = 0;
@@ -285,8 +285,8 @@ impl BoostProcessor {
         self.hp_state.fill([0.0; 4]);
     }
 
-    /// Обробляє інтерлівований буфер на місці. Не виділяє пам'ять і не блокує —
-    /// безпечно для real-time потоку аудіорушія.
+    /// Processes an interleaved buffer in place. Doesn't allocate or block —
+    /// safe for the audio engine's real-time thread.
     pub fn process(&mut self, buf: &mut [f32]) {
         let ch = self.ch;
         let on = self.params.enabled();
@@ -299,7 +299,7 @@ impl BoostProcessor {
         let (mut pk, mut min_g) = (0.0f32, 1.0f32);
 
         for fr in buf.chunks_exact_mut(ch) {
-            // плавна зміна рівня без клацань
+            // smooth level changes without clicks
             self.smooth_gain = g0 + (self.smooth_gain - g0) * self.gain_coef;
             let mut g = self.smooth_gain;
 
@@ -321,8 +321,8 @@ impl BoostProcessor {
             }
 
             if sup {
-                // компресор «вгору»: тихі місця (діалоги, згасання) підтягуються до цілі,
-                // гучне проходить без змін — його далі тримають лімітер і кліпер
+                // upward compressor: quiet parts (dialogue, fade-outs) are lifted towards the target,
+                // loud parts pass unchanged — the limiter and clipper handle them next
                 let ms = fr.iter().map(|x| x * x).sum::<f32>() / ch as f32 * g * g;
                 let c = if ms > self.up_ms { self.det_att } else { self.det_rel };
                 self.up_ms = ms + (self.up_ms - ms) * c;
@@ -332,7 +332,7 @@ impl BoostProcessor {
                 g *= self.up_gain;
             }
 
-            // 1) підсилюємо, кладемо в лінію затримки, дістаємо кадр 5 мс тому
+            // 1) apply gain, push into the delay line, take the frame from 5 ms ago
             let mut frame_peak = 0.0f32;
             let base = self.d_pos * ch;
             for (c, x) in fr.iter_mut().enumerate() {
@@ -343,7 +343,7 @@ impl BoostProcessor {
             }
             self.d_pos = (self.d_pos + 1) % self.look;
 
-            // 2) потрібний коефіцієнт + ковзний мінімум по вікну lookahead + hold
+            // 2) required gain + sliding minimum over the lookahead + hold window
             let req = if frame_peak > lim_ceiling { lim_ceiling / frame_peak } else { 1.0 };
             while self.dq_count > 0 && self.dq_idx[self.dq_head] + self.window < self.frame {
                 self.dq_head = (self.dq_head + 1) % cap;
@@ -363,7 +363,7 @@ impl BoostProcessor {
             self.lim_gain = target + (self.lim_gain - target) * c;
             min_g = min_g.min(self.lim_gain);
 
-            // 3) лімітер, (Super Boost) м'який кліпер, запобіжне обрізання
+            // 3) limiter, (Super Boost) soft clipper, safety clamp
             for x in fr.iter_mut() {
                 let mut v = *x * self.lim_gain;
                 if sup {
@@ -392,7 +392,7 @@ mod tests {
         let mut buf = vec![0f32; 960];
         let mut peak = 0f32;
         for i in 0..150 {
-            for f in buf.chunks_exact_mut(2) {
+            for f in buf.as_chunks_mut::<2>().0 {
                 let v = amp * (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 48000.0).sin();
                 f[0] = v;
                 f[1] = v;
@@ -437,7 +437,7 @@ mod tests {
         assert!((peak - 0.25).abs() < 0.01, "peak {peak}");
         let (peak, gr) = run(BoostMode::Limiter, 0.9, 500);
         assert!(peak <= CEILING + 1e-6 && peak > 0.9 && gr > 10.0);
-        // 1000% теж без кліпінгу
+        // 1000% doesn't clip either
         let (peak, _) = run(BoostMode::Limiter, 0.5, 1000);
         assert!(peak <= CEILING + 1e-6, "peak {peak}");
     }

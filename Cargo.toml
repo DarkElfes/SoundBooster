@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-# APO-DLL написана на C++ (apo-cpp/), бо аудіорушій створює її через COM-агрегацію
+# The APO DLL is written in C++ (apo-cpp/) because the audio engine creates it via COM aggregation
 members = ["core", "app"]
 
 [workspace.dependencies]
@@ -31,7 +31,7 @@ windows = { version = "0.58", features = [
 [profile.release]
 opt-level = 3
 lto = true
-# паніка всередині audiodg.exe не повинна розмотувати стек через FFI
+# a panic inside audiodg.exe must not unwind across FFI
 panic = "abort"
 
 [profile.dev]

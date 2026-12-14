@@ -1,6 +1,6 @@
-//! Служба SoundBoosterSvc (LocalSystem):
-//! - тримає спільну пам'ять з параметрами (переживає перезапуск аудіосервісу);
-//! - кожні кілька секунд перевіряє пристрої виводу й додає наш ефект на нові.
+//! SoundBoosterSvc service (LocalSystem):
+//! - owns the shared memory with parameters (survives audio service restarts);
+//! - every few seconds checks output devices and adds our effect to new ones.
 
 use crate::install;
 use booster_core::shared::SharedParams;
@@ -53,15 +53,15 @@ fn run() -> windows_service::Result<()> {
     })?;
     handle.set_service_status(status(ServiceState::Running))?;
 
-    // поки служба жива — параметри підсилення не зникають
+    // while the service is alive, boost parameters persist
     let shared = SharedParams::create_or_open().ok();
     install::enable_privileges();
 
-    // запобіжник: не більше 3 перезапусків звуку за 10 хвилин
+    // safety valve: at most 3 audio restarts per 10 minutes
     let mut restarts: Vec<Instant> = Vec::new();
     let mut tick: u64 = 0;
-    // захист від збоїв: APO записує PID audiodg.exe; якщо він часто змінюється —
-    // audiodg падає й перезапускається, тож прибираємо ефект і повертаємо звук
+    // crash protection: the APO records the audiodg.exe PID; if it changes often,
+    // audiodg is crashing and restarting, so remove the effect and restore audio
     let mut host_pids: Vec<Instant> = Vec::new();
     let mut last_pid = shared.as_ref().map(|s| s.params().diag[diag::HOST_PID].load(Relaxed)).unwrap_or(0);
     loop {
@@ -86,8 +86,8 @@ fn run() -> windows_service::Result<()> {
             }
         }
         tick += 1;
-        if tick % 3 != 0 {
-            continue; // пристрої перевіряємо раз на 3 с
+        if !tick.is_multiple_of(3) {
+            continue; // devices are checked every 3 s
         }
         let Ok(changed) = install::configure_endpoints() else { continue };
         if changed.iter().any(|e| e.active) {

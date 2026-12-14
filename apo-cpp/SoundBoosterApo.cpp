@@ -1,12 +1,12 @@
-// Sound Booster APO — системний аудіоефект (Endpoint Effect), який Windows
-// завантажує в audiodg.exe і пропускає через нього весь звук пристрою.
+// Sound Booster APO — a system audio effect (Endpoint Effect) that Windows
+// loads into audiodg.exe and routes all of the device's audio through.
 //
-// Написано на C++/ATL, бо аудіорушій створює APO через COM-агрегацію,
-// а ATL реалізує її правильно (CComCoClass => DECLARE_AGGREGATABLE).
+// Written in C++/ATL because the audio engine creates APOs via COM aggregation,
+// and ATL implements it correctly (CComCoClass => DECLARE_AGGREGATABLE).
 //
-// Параметри (рівень, режим) береться зі спільної пам'яті Global\SoundBooster.Params.v1,
-// яку створює служба SoundBoosterSvc (Rust). Розкладка структури Params має
-// збігатися з core/src/dsp.rs.
+// Parameters (level, mode) come from the shared memory Global\SoundBooster.Params.v1,
+// created by the SoundBoosterSvc service (Rust). The Params layout must
+// match core/src/dsp.rs.
 
 #define WIN32_LEAN_AND_MEAN
 #define _ATL_FREE_THREADED
@@ -37,7 +37,7 @@ using namespace ATL;
 static const CLSID CLSID_SoundBoosterApo = {0x59fc823c, 0xcc25, 0x43be, {0x97, 0x3d, 0xfa, 0x49, 0xda, 0x34, 0x54, 0x8a}};
 class DECLSPEC_UUID("59FC823C-CC25-43BE-973D-FA49DA34548A") SoundBoosterApoClass;
 
-// ------------------------------------------------------------------ спільні параметри
+// ------------------------------------------------------------------ shared parameters
 
 namespace diag {
 enum : int {
@@ -49,11 +49,11 @@ enum : int {
 
 struct Params {
     std::atomic<uint32_t> boost_percent;  // 0 => 100
-    std::atomic<uint32_t> disabled;       // 0 => увімкнено
+    std::atomic<uint32_t> disabled;       // 0 => enabled
     std::atomic<uint32_t> mode;           // 0 limiter, 1 superboost, 2 raw
     std::atomic<float> meter_peak;
     std::atomic<float> meter_gr_db;
-    std::atomic<uint32_t> flags;          // біти FLAG_*
+    std::atomic<uint32_t> flags;          // FLAG_* bits
 
     std::atomic<uint64_t> heartbeat;
     std::atomic<uint32_t> instances;
@@ -112,7 +112,7 @@ static Params* OpenShared() {
         CloseHandle(h);
         return nullptr;
     }
-    // handle і view тримаємо до кінця процесу (DllCanUnloadNow => S_FALSE)
+    // keep the handle and view until the process exits (DllCanUnloadNow => S_FALSE)
     Log("shared memory OK");
     return static_cast<Params*>(view);
 }
@@ -123,7 +123,7 @@ static Params& P() {
         if (!s) {
             static Params local{};
             s = &local;
-            // для тестів: SOUNDBOOSTER_TEST_PERCENT=500
+            // for tests: SOUNDBOOSTER_TEST_PERCENT=500
             wchar_t buf[16];
             if (GetEnvironmentVariableW(L"SOUNDBOOSTER_TEST_PERCENT", buf, 16)) s->boost_percent = _wtoi(buf);        }
         s->diag[diag::HOST_PID] = GetCurrentProcessId();
@@ -134,8 +134,8 @@ static Params& P() {
 
 static void Count(int i) { P().diag[i].fetch_add(1, std::memory_order_relaxed); }
 
-// ------------------------------------------------------------------ DSP (порт core/src/dsp.rs)
-// Константи й порядок обчислень мають збігатися з Rust-версією: її покривають тести гучності.
+// ------------------------------------------------------------------ DSP (port of core/src/dsp.rs)
+// Constants and order of operations must match the Rust version: it is covered by the loudness tests.
 
 namespace dsp {
 constexpr float CEILING = 0.97f;
@@ -151,7 +151,7 @@ constexpr float HPF_HZ = 120.0f;
 
 inline float Coef(float sr, float ms) { return std::exp(-1.0f / (sr * ms / 1000.0f)); }
 
-// лінійно до CLIP_KNEE*стеля, далі tanh-коліно до стелі (неперервна похідна)
+// linear up to CLIP_KNEE*ceiling, then a tanh knee towards the ceiling (continuous derivative)
 inline float SoftClip(float x) {
     float u = std::fabs(x) / CEILING;
     if (u <= CLIP_KNEE) return x;
@@ -183,7 +183,7 @@ public:
         dqVal_.assign(window_ + 2, 0.0f);
         dqIdx_.assign(window_ + 2, 0);
         hpState_.assign(ch_ * 4, 0.0f);
-        // Butterworth high-pass 2-го порядку (RBJ cookbook, Q = 1/sqrt2)
+        // 2nd-order Butterworth high-pass (RBJ cookbook, Q = 1/sqrt2)
         const float w0 = 2.0f * 3.14159265358979f * HPF_HZ / sr;
         const float alpha = std::sin(w0) * 0.70710678118654752f;
         const float cw = std::cos(w0), a0 = 1.0f + alpha;
@@ -213,7 +213,7 @@ public:
         upGain_ = 1.0f;
     }
 
-    // Обробка інтерлівованого буфера на місці. Без виділення пам'яті та блокувань.
+    // Processes an interleaved buffer in place. No allocations or locks.
     void Process(float* buf, size_t frames) {
         using namespace dsp;
         Params& p = P();
@@ -257,7 +257,7 @@ public:
             }
 
             if (sup) {
-                // компресор «вгору»: тихе підтягується до цілі, гучне проходить без змін
+                // upward compressor: quiet parts are lifted to the target, loud ones pass unchanged
                 float ms = 0.0f;
                 for (size_t c = 0; c < ch_; ++c) ms += fr[c] * fr[c];
                 ms = ms / (float)ch_ * g * g;
@@ -269,7 +269,7 @@ public:
                 g *= upGain_;
             }
 
-            // 1) підсилення -> лінія затримки, на вихід кадр 5 мс тому
+            // 1) gain -> delay line, output the frame from 5 ms ago
             float framePeak = 0.0f;
             size_t base = dPos_ * ch_;
             for (size_t c = 0; c < ch_; ++c) {
@@ -280,7 +280,7 @@ public:
             }
             dPos_ = (dPos_ + 1) % look_;
 
-            // 2) потрібний коефіцієнт + ковзний мінімум по вікну lookahead + hold
+            // 2) required gain + sliding minimum over the lookahead + hold window
             float req = framePeak > limCeiling ? limCeiling / framePeak : 1.0f;
             while (dqCount_ > 0 && dqIdx_[dqHead_] + window_ < frame_) {
                 dqHead_ = (dqHead_ + 1) % cap;
@@ -298,7 +298,7 @@ public:
             limGain_ = target + (limGain_ - target) * k;
             minG = std::fmin(minG, limGain_);
 
-            // 3) лімітер, (Super Boost) м'який кліпер, запобіжне обрізання
+            // 3) limiter, (Super Boost) soft clipper, safety clamp
             for (size_t c = 0; c < ch_; ++c) {
                 float v = fr[c] * limGain_;
                 if (sup) v = SoftClip(v);
@@ -325,7 +325,7 @@ private:
     float attack_ = 0, release_ = 0, gainCoef_ = 0, detAtt_ = 0, detRel_ = 0, upFall_ = 0, upRise_ = 0;
 };
 
-// ------------------------------------------------------------------ формати
+// ------------------------------------------------------------------ formats
 
 struct FormatInfo {
     bool valid = false;
@@ -369,9 +369,9 @@ class ATL_NO_VTABLE CBoosterApo : public CComObjectRootEx<CComMultiThreadModel>,
                                   public IAudioProcessingObjectConfiguration,
                                   public IAudioSystemEffects {
 public:
-    DECLARE_NO_REGISTRY()           // реєстрацію робить інсталятор (Rust)
+    DECLARE_NO_REGISTRY()           // registration is done by the installer (Rust)
     DECLARE_PROTECT_FINAL_CONSTRUCT()
-    // CComCoClass за замовчуванням => DECLARE_AGGREGATABLE: підтримує і агрегацію, і звичайне створення
+    // CComCoClass defaults to DECLARE_AGGREGATABLE: supports both aggregated and plain creation
 
     BEGIN_COM_MAP(CBoosterApo)
         COM_INTERFACE_ENTRY(IAudioProcessingObject)
@@ -477,8 +477,8 @@ public:
             delete m_proc;
             m_proc = nullptr;
         }
-        // Ніколи не відмовляємо аудіорушію: інакше звук пристрою зникає повністю.
-        // Якщо формат не float32 — звук іде без змін.
+        // Never refuse the audio engine: otherwise the device's audio disappears entirely.
+        // If the format isn't float32, audio passes through unchanged.
         if (f.isFloat32) m_proc = new (std::nothrow) BoostProcessor(f.rate, f.channels);
         m_channels = f.channels;
         if (!relock) {
@@ -505,7 +505,7 @@ public:
         return S_OK;
     }
 
-    // ---- IAudioProcessingObjectRT (real-time потік: ніякого очікування на замок)
+    // ---- IAudioProcessingObjectRT (real-time thread: never wait on a lock)
     STDMETHODIMP_(void) APOProcess(UINT32 nIn, APO_CONNECTION_PROPERTY** in, UINT32 nOut,
                                    APO_CONNECTION_PROPERTY** out) override {
         if (nIn == 0 || nOut == 0 || !in || !out || !in[0] || !out[0]) return;
@@ -515,14 +515,14 @@ public:
         o->u32BufferFlags = i->u32BufferFlags;
 
         std::unique_lock<std::mutex> g(m_lock, std::try_to_lock);
-        if (!g.owns_lock() || !m_proc) return;  // in-place: звук іде без змін
+        if (!g.owns_lock() || !m_proc) return;  // in-place: audio passes through unchanged
         const size_t frames = i->u32ValidFrameCount;
         const size_t n = frames * m_proc->Channels();
         float* src = reinterpret_cast<float*>(i->pBuffer);
         float* dst = reinterpret_cast<float*>(o->pBuffer);
         if (!dst || n == 0) return;
         if (i->u32BufferFlags == BUFFER_SILENT || !src) {
-            ZeroMemory(dst, n * sizeof(float));  // "тихий" буфер може містити сміття
+            ZeroMemory(dst, n * sizeof(float));  // a "silent" buffer may contain junk
         } else if (src != dst) {
             memcpy(dst, src, n * sizeof(float));
         }
@@ -530,7 +530,7 @@ public:
         o->u32BufferFlags = BUFFER_VALID;
         if (!m_firstLogged) {
             m_firstLogged = true;
-            // Log пише у файл — лише один раз, щоб не гальмувати real-time потік
+            // Log writes to a file — only once, so the real-time thread isn't slowed down
             Log("APOProcess: first buffer processed (%u frames)", (unsigned)frames);
         }
     }
@@ -551,7 +551,7 @@ private:
         if (!r.isFloat32) {
             hr = APOERR_FORMAT_NOT_SUPPORTED;
         } else if (o.valid && (o.channels != r.channels || o.rate != r.rate)) {
-            // Ефект "на місці": пропонуємо формат протилежної сторони, якщо він float32
+            // In-place effect: suggest the opposite side's format if it is float32
             if (o.isFloat32) {
                 result = opp;
                 hr = S_FALSE;
@@ -593,7 +593,7 @@ private:
 
 OBJECT_ENTRY_AUTO(CLSID_SoundBoosterApo, CBoosterApo)
 
-// ------------------------------------------------------------------ модуль DLL
+// ------------------------------------------------------------------ DLL module
 
 class CSoundBoosterModule : public CAtlDllModuleT<CSoundBoosterModule> {};
 CSoundBoosterModule _AtlModule;
@@ -612,6 +612,6 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
 }
 
 STDAPI DllCanUnloadNow() {
-    // спільна пам'ять відображена до кінця процесу — не даємо вивантажити DLL
+    // shared memory stays mapped until the process exits — don't let the DLL unload
     return S_FALSE;
 }

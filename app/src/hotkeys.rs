@@ -1,4 +1,4 @@
-//! Глобальні гарячі клавіші (RegisterHotKey) і розбір рядків на кшталт "Ctrl+Alt+Up".
+//! Global hotkeys (RegisterHotKey) and parsing of strings like "Ctrl+Alt+Up".
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
@@ -62,7 +62,7 @@ fn key_code(t: &str) -> Option<u32> {
 }
 
 
-/// Назва клавіші для рядка комбінації (обернене до `key_code`). None — клавіша не підтримується.
+/// Key name for a hotkey string (inverse of `key_code`). None — key not supported.
 pub fn key_name(vk: u32) -> Option<String> {
     Some(match vk {
         0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
@@ -92,7 +92,7 @@ pub fn key_name(vk: u32) -> Option<String> {
     })
 }
 
-/// Префікс модифікаторів ("Ctrl+Alt+"), біти як у `parse`.
+/// Modifier prefix ("Ctrl+Alt+"), bits as in `parse`.
 pub fn mods_prefix(mods: u32) -> String {
     let mut s = String::new();
     for (bit, name) in [(0x2, "Ctrl"), (0x1, "Alt"), (0x4, "Shift"), (0x8, "Win")] {
@@ -104,7 +104,7 @@ pub fn mods_prefix(mods: u32) -> String {
     s
 }
 
-/// Рядок комбінації, який потім розбирає `parse`.
+/// Hotkey string that `parse` can read back.
 pub fn format(mods: u32, vk: u32) -> Option<String> {
     Some(mods_prefix(mods) + &key_name(vk)?)
 }

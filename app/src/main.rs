@@ -3,6 +3,7 @@
 extern crate native_windows_gui as nwg;
 
 mod gfx;
+mod glyph;
 mod hotkeys;
 mod icon;
 mod install;
@@ -22,7 +23,7 @@ fn msg(text: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_ST
 }
 
 fn single_instance(wait: bool) -> Option<HANDLE> {
-    // після встановлення попередній екземпляр ще кілька мс тримає м'ютекс
+    // right after installation the previous instance holds the mutex for a few more ms
     for _ in 0..if wait { 50 } else { 1 } {
         let h = unsafe { CreateMutexW(None, true, w!("Local\\SoundBooster.SingleInstance")) }.ok()?;
         if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
@@ -45,34 +46,34 @@ fn main() {
         return;
     }
     if has("--install") {
-        // запускається з правами адміністратора з трей-програми
+        // launched elevated from the tray app
         if let Err(e) = install::install() {
-            msg(&format!("Не вдалося встановити аудіоефект:\n\n{e}"), MB_OK | MB_ICONERROR);
+            msg(&format!("Failed to install the audio effect:\n\n{e}"), MB_OK | MB_ICONERROR);
             std::process::exit(1);
         }
         return;
     }
     if has("--uninstall") {
         if !has("--quiet")
-            && !msg("Видалити Sound Booster із системи?\nЗвукові пристрої повернуться до початкових налаштувань.", MB_YESNO | MB_ICONQUESTION)
+            && !msg("Remove Sound Booster from the system?\nAudio devices will be restored to their original settings.", MB_YESNO | MB_ICONQUESTION)
         {
             return;
         }
         match install::uninstall() {
             Ok(()) => {
                 if !has("--quiet") {
-                    msg("Sound Booster видалено.", MB_OK | MB_ICONINFORMATION);
+                    msg("Sound Booster has been removed.", MB_OK | MB_ICONINFORMATION);
                 }
             }
             Err(e) => {
-                msg(&format!("Помилка під час видалення:\n\n{e}"), MB_OK | MB_ICONERROR);
+                msg(&format!("Error while uninstalling:\n\n{e}"), MB_OK | MB_ICONERROR);
                 std::process::exit(1);
             }
         }
         return;
     }
 
-    // --preview: показати вікна без жодних змін у системі (розробка інтерфейсу)
+    // --preview: show the windows without changing anything in the system (UI development)
     let preview = has("--preview") || has("--preview-offscreen");
     let _mutex = if preview { None } else { Some(single_instance(has("--after-install"))) };
     if matches!(_mutex, Some(None)) {
@@ -81,13 +82,13 @@ fn main() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    nwg::init().expect("Не вдалося ініціалізувати GUI");
+    nwg::init().expect("Failed to initialize the GUI");
     let mut font = nwg::Font::default();
     if nwg::Font::builder().family("Segoe UI").size(16).build(&mut font).is_ok() {
         let _ = nwg::Font::set_global_default(Some(font));
     }
 
-    let app = ui::App::build(preview, has("--preview-offscreen")).expect("Не вдалося створити вікна");
+    let app = ui::App::build(preview, has("--preview-offscreen")).expect("Failed to create windows");
     if app.should_quit() {
         return;
     }

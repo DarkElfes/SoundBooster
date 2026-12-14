@@ -1,4 +1,4 @@
-# Статичний CRT: APO-DLL завантажується в системний audiodg.exe і не повинна
-# залежати від встановленого Visual C++ Redistributable.
+# Static CRT: the APO DLL is loaded into the system audiodg.exe and must not
+# depend on an installed Visual C++ Redistributable.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

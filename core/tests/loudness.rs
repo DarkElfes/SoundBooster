@@ -1,5 +1,5 @@
-//! Вимірювання гучності на синтетичній «музиці» (як мастеринг сучасного треку)
-//! і на тихому «фільмі». Запуск: cargo test -p booster-core --release --test loudness -- --nocapture
+//! Loudness measurements on synthetic "music" (mastered like a modern track)
+//! and on a quiet "movie". Run: cargo test -p booster-core --release --test loudness -- --nocapture
 
 use booster_core::dsp::{BoostMode, BoostProcessor, Params, ParamsRef};
 
@@ -15,8 +15,8 @@ impl Rng {
     }
 }
 
-/// ~10 с «поп-треку»: бочка, бас, малий, хет, пед. Стерео, peak = 1.0, потім «мастеринг»
-/// жорстким лімітуванням +6 дБ — як у більшості сучасних треків (crest ~9-10 дБ).
+/// ~10 s "pop track": kick, bass, snare, hi-hat, pad. Stereo, peak = 1.0, then "mastered"
+/// with +6 dB hard limiting — like most modern tracks (crest ~9-10 dB).
 pub fn music() -> Vec<f32> {
     let n = SR as usize * 10;
     let mut rng = Rng(0x1234_5678_9abc_def1);
@@ -28,22 +28,22 @@ pub fn music() -> Vec<f32> {
         let t = i as f32 / SR as f32;
         let pb = i % beat;
         let tb = pb as f32 / SR as f32;
-        // бочка: свіп 120 -> 50 Гц
+        // kick: sweep 120 -> 50 Hz
         let kick_ph = 2.0 * std::f32::consts::PI * (50.0 * tb + 70.0 * 0.03 * (1.0 - (-tb / 0.03).exp()));
         let kick = 0.9 * kick_ph.sin() * (-tb / 0.15).exp();
-        // бас: 55/73 Гц, 3 гармоніки
-        let f = if (i / (beat * 4)) % 2 == 0 { 55.0 } else { 73.4 };
+        // bass: 55/73 Hz, 3 harmonics
+        let f = if (i / (beat * 4)).is_multiple_of(2) { 55.0 } else { 73.4 };
         let ph = 2.0 * std::f32::consts::PI * f * t;
         let bass = 0.3 * (ph.sin() + 0.5 * (2.0 * ph).sin() + 0.25 * (3.0 * ph).sin());
-        // малий на слабку долю
+        // snare on the offbeat
         let noise = rng.next();
         let snare = if (i / beat) % 2 == 1 { 0.5 * noise * (-tb / 0.08).exp() } else { 0.0 };
-        // хет: high-pass шум кожну 1/8
+        // hi-hat: high-passed noise every 1/8
         let hp = noise - hp_prev;
         hp_prev = noise;
         let th = (i % (beat / 2)) as f32 / SR as f32;
         let hat = 0.15 * hp * (-th / 0.02).exp();
-        // пед + вокал-подібний тон
+        // pad + vocal-like tone
         let pad: f32 = [220.0f32, 277.2, 329.6].iter().map(|f| 0.08 * (2.0 * std::f32::consts::PI * f * t).sin()).sum();
         lp += 0.05 * (rng.next() - lp);
         let voc = 0.15 * (2.0 * std::f32::consts::PI * 440.0 * t + 3.0 * lp).sin() * (0.6 + 0.4 * (6.0 * t).sin());
@@ -53,14 +53,14 @@ pub fn music() -> Vec<f32> {
         out[i * 2 + 1] = r;
     }
     let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
-    // «мастеринг»: +6 дБ і м'яке обмеження до 0.98
+    // "mastering": +6 dB and soft limiting to 0.98
     for x in out.iter_mut() {
         *x = (*x / peak * 2.0).tanh() * 0.98;
     }
     out
 }
 
-/// Тихий «фільм»: мовні сплески -24 дБ RMS, рідкісні гучні піки.
+/// Quiet "movie": speech bursts at -24 dB RMS, rare loud peaks.
 pub fn movie() -> Vec<f32> {
     let n = SR as usize * 10;
     let mut rng = Rng(42);
@@ -84,7 +84,7 @@ pub fn rms_db(x: &[f32]) -> f32 {
 }
 
 
-/// Гучність за BS.1770 (K-зважування, без гейтингу), LUFS. Стерео інтерлівоване, 48 кГц.
+/// BS.1770 loudness (K-weighting, no gating), LUFS. Interleaved stereo, 48 kHz.
 pub fn lufs(x: &[f32]) -> f32 {
     let st1 = ([1.53512485958697, -2.69169618940638, 1.19839281085285], [-1.69065929318241, 0.73248077421585]);
     let st2 = ([1.0, -2.0, 1.0], [-1.99004745483398, 0.99007225036621]);
@@ -103,7 +103,7 @@ pub fn lufs(x: &[f32]) -> f32 {
     }
     (-0.691 + 10.0 * (sum / (x.len() / 2) as f64).max(1e-12).log10()) as f32
 }
-/// Обробляє сигнал буферами по 480 кадрів, повертає вихід (без перших 0.5 с).
+/// Processes the signal in 480-frame buffers, returns the output (without the first 0.5 s).
 pub fn process(sig: &[f32], mode: BoostMode, pct: u32, flags: u32) -> Vec<f32> {
     let params = Params::new();
     params.apply(pct, true, mode, flags);
@@ -115,7 +115,7 @@ pub fn process(sig: &[f32], mode: BoostMode, pct: u32, flags: u32) -> Vec<f32> {
     out.split_off(SR as usize)
 }
 
-/// THD+N синуса після обробки, %: усе, що не є основною частотою (Goertzel-проєкція).
+/// THD+N of a sine after processing, %: everything that isn't the fundamental (Goertzel projection).
 pub fn thd_n(freq: f32, amp: f32, mode: BoostMode, pct: u32) -> f32 {
     let n = SR as usize * 3;
     let sig: Vec<f32> = (0..n)
@@ -126,7 +126,7 @@ pub fn thd_n(freq: f32, amp: f32, mode: BoostMode, pct: u32) -> f32 {
         .collect();
     let out = process(&sig, mode, pct, 0);
     let mono: Vec<f64> = out.chunks(2).map(|c| c[0] as f64).collect();
-    // проєкція на sin/cos основної частоти
+    // projection onto sin/cos of the fundamental
     let (mut s, mut c) = (0f64, 0f64);
     for (i, x) in mono.iter().enumerate() {
         let ph = 2.0 * std::f64::consts::PI * freq as f64 * i as f64 / SR as f64;
@@ -160,7 +160,7 @@ fn loudness_report() {
     let mut music_res = vec![];
     for (name, sig) in [("music", music()), ("movie", movie())] {
         let base = lufs(&sig[SR as usize..]);
-        println!("\n{name}: input {base:.1} LUFS (зміна гучності, LU)");
+        println!("\n{name}: input {base:.1} LUFS (loudness change, LU)");
         for mode in BoostMode::ALL {
             let r = report_row(&sig, base, &format!("{mode:?}"), mode, 0);
             if name == "music" {
@@ -169,7 +169,7 @@ fn loudness_report() {
         }
         report_row(&sig, base, "SuperBoost+small", BoostMode::SuperBoost, booster_core::dsp::flags::SMALL_SPEAKERS);
     }
-    println!("\nTHD+N, % (синус, 500%):");
+    println!("\nTHD+N, % (sine, 500%):");
     for mode in BoostMode::ALL {
         println!(
             "  {:<11} 1 kHz@0.5: {:5.2}   60 Hz@0.5: {:5.2}   1 kHz@0.05: {:5.2}",
@@ -179,13 +179,13 @@ fn loudness_report() {
             thd_n(1000.0, 0.05, mode, 500)
         );
     }
-    // Super Boost на гучній музиці має бути помітно гучнішим за чистий режим (≥ +2 дБ при 500%)
+    // Super Boost on loud music must be noticeably louder than clean mode (≥ +2 dB at 500%)
     assert!(music_res[1][3] >= music_res[0][3] + 2.0, "{music_res:?}");
-    // чистий режим не повинен спотворювати бас (лімітер не модулює хвилю)
+    // clean mode must not distort bass (the limiter doesn't modulate the waveform)
     assert!(thd_n(60.0, 0.5, BoostMode::Limiter, 500) < 3.0);
 }
 
-/// Гучність «через динамік ноутбука»: те, що нижче ~150 Гц, він не відтворює.
+/// Loudness "through a laptop speaker": it doesn't reproduce anything below ~150 Hz.
 pub fn lufs_laptop(x: &[f32]) -> f32 {
     let w0 = 2.0 * std::f64::consts::PI * 150.0 / SR as f64;
     let alpha = w0.sin() * std::f64::consts::FRAC_1_SQRT_2;
@@ -209,7 +209,7 @@ pub fn lufs_laptop(x: &[f32]) -> f32 {
 fn small_speakers_report() {
     let sig = music();
     let base = lufs_laptop(&sig[SR as usize..]);
-    println!("\nmusic через модель динаміка ноутбука: {base:.1} LUFS");
+    println!("\nmusic through laptop speaker model: {base:.1} LUFS");
     for (label, mode, fl) in [
         ("Limiter", BoostMode::Limiter, 0),
         ("Limiter+small", BoostMode::Limiter, booster_core::dsp::flags::SMALL_SPEAKERS),

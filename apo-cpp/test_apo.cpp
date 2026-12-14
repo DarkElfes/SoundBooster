@@ -1,6 +1,6 @@
-// Тест APO-DLL так, як її використовує аудіорушій Windows:
-// агреговане створення (outer IUnknown), узгодження формату, Lock/Process/Unlock.
-// Запуск: test_apo.exe <шлях до SoundBoosterApo.dll>. Код виходу 0 = все гаразд.
+// Tests the APO DLL the way the Windows audio engine uses it:
+// aggregated creation (outer IUnknown), format negotiation, Lock/Process/Unlock.
+// Usage: test_apo.exe <path to SoundBoosterApo.dll>. Exit code 0 = all good.
 
 #include <windows.h>
 #include <mmreg.h>
@@ -20,7 +20,7 @@ static int g_failures = 0;
         else { printf("  FAIL %s (line %d)\n", msg, __LINE__); ++g_failures; } \
     } while (0)
 
-// ---- простий IAudioMediaType
+// ---- minimal IAudioMediaType
 class FakeType : public IAudioMediaType {
     LONG m_ref = 1;
     WAVEFORMATEXTENSIBLE m_wf{};
@@ -62,7 +62,7 @@ public:
     STDMETHODIMP GetUncompressedAudioFormat(UNCOMPRESSEDAUDIOFORMAT*) override { return E_NOTIMPL; }
 };
 
-// ---- зовнішній об'єкт, що агрегує APO (як це робить audiodg)
+// ---- outer object that aggregates the APO (as audiodg does)
 class Outer : public IUnknown {
     LONG m_ref = 1;
 
@@ -71,7 +71,7 @@ public:
     static LONG alive;
     Outer() { ++alive; }
     ~Outer() {
-        // правило агрегації: перед звільненням внутрішнього — стабілізуємо свій лічильник
+        // aggregation rule: stabilize our own refcount before releasing the inner object
         m_ref = 1;
         if (inner) inner->Release();
         --alive;
@@ -130,7 +130,7 @@ static void TestInstance(IUnknown* unk, const char* label) {
     CHECK(SUCCEEDED(unk->QueryInterface(&sfx)), "QI IAudioSystemEffects");
     if (!apo || !rt || !cfg || !sfx) return;
 
-    // ідентичність COM: QI(IUnknown) з будь-якого інтерфейсу дає той самий об'єкт
+    // COM identity: QI(IUnknown) from any interface returns the same object
     IUnknown *u1 = nullptr, *u2 = nullptr;
     apo->QueryInterface(IID_PPV_ARGS(&u1));
     rt->QueryInterface(IID_PPV_ARGS(&u2));
@@ -182,7 +182,7 @@ static void TestInstance(IUnknown* unk, const char* label) {
     printf("       0.90 @500%% -> peak %.4f\n", p2);
     CHECK(p2 <= 0.9701f && p2 > 0.9f, "limiter keeps peak <= 0.97");
 
-    // тихий буфер зі сміттям має стати нулями
+    // a silent buffer full of junk must become zeros
     {
         std::vector<float> junk(960, 0.7f);
         APO_CONNECTION_PROPERTY prop{};
@@ -205,12 +205,12 @@ static void TestInstance(IUnknown* unk, const char* label) {
     CHECK(SUCCEEDED(cfg->UnlockForProcess()), "UnlockForProcess");
     CHECK(SUCCEEDED(cfg->UnlockForProcess()), "double unlock tolerated");
 
-    // формат не float -> Lock не падає, звук іде без змін
+    // non-float format -> Lock doesn't fail, audio passes through unchanged
     desc.pFormat = pcm16;
     CHECK(SUCCEEDED(cfg->LockForProcess(1, &pd, 1, &pd)), "Lock with PCM16 -> passthrough");
     CHECK(SUCCEEDED(cfg->UnlockForProcess()), "Unlock after passthrough");
 
-    // процес без Lock не повинен падати
+    // processing without Lock must not crash
     RunTone(rt, 0.5f, 2);
     CHECK(true, "APOProcess without lock is harmless");
 
@@ -240,7 +240,7 @@ int wmain(int argc, wchar_t** argv) {
     printf("DllGetClassObject -> %#lx\n", (unsigned long)hr);
     if (FAILED(hr)) return 1;
 
-    // 1) агреговане створення — саме так робить audiodg.exe
+    // 1) aggregated creation — exactly what audiodg.exe does
     {
         Outer* outer = new Outer();
         hr = cf->CreateInstance(outer, IID_IUnknown, (void**)&outer->inner);
@@ -251,7 +251,7 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(Outer::alive == 0, "outer and inner destroyed");
     }
 
-    // 2) звичайне створення
+    // 2) plain creation
     {
         IUnknown* unk = nullptr;
         hr = cf->CreateInstance(nullptr, IID_IUnknown, (void**)&unk);

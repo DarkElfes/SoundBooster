@@ -1,5 +1,5 @@
-//! Спільна пам'ять `Global\SoundBooster.Params.v1` між трей-програмою (користувач),
-//! службою (SYSTEM) та APO всередині audiodg.exe (LOCAL SERVICE).
+//! Shared memory `Global\SoundBooster.Params.v1` between the tray app (user),
+//! the service (SYSTEM) and the APO inside audiodg.exe (LOCAL SERVICE).
 
 use crate::dsp::Params;
 use windows::core::{w, PCWSTR};
@@ -11,8 +11,8 @@ use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Memory::*;
 
 const NAME: PCWSTR = w!("Global\\SoundBooster.Params.v1");
-/// Доступ на читання/запис для всіх (включно з LOCAL SERVICE) + низька мітка цілісності,
-/// щоб звичайна (не адмінська) програма могла змінювати рівень.
+/// Read/write access for everyone (including LOCAL SERVICE) + low integrity label,
+/// so a regular (non-admin) program can change the level.
 const SDDL: PCWSTR = w!("D:(A;;GA;;;WD)(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)S:(ML;;NW;;;LW)");
 
 pub struct SharedParams {
@@ -20,13 +20,13 @@ pub struct SharedParams {
     view: MEMORY_MAPPED_VIEW_ADDRESS,
 }
 
-// Вміст — лише атомарні змінні.
+// Contents are atomics only.
 unsafe impl Send for SharedParams {}
 unsafe impl Sync for SharedParams {}
 
 impl SharedParams {
-    /// Створює (або відкриває наявну) спільну пам'ять. Потрібен SeCreateGlobalPrivilege —
-    /// він є в служб (SYSTEM, LOCAL SERVICE) і в адміністраторів.
+    /// Creates (or opens existing) shared memory. Requires SeCreateGlobalPrivilege —
+    /// services (SYSTEM, LOCAL SERVICE) and administrators have it.
     pub fn create_or_open() -> windows::core::Result<Self> {
         unsafe {
             let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -43,7 +43,7 @@ impl SharedParams {
         }
     }
 
-    /// Лише відкриває наявну (для трей-програми без прав адміністратора).
+    /// Only opens an existing mapping (for the tray app without admin rights).
     pub fn open() -> windows::core::Result<Self> {
         unsafe {
             let h = OpenFileMappingW((FILE_MAP_READ | FILE_MAP_WRITE).0, false, NAME)?;
@@ -62,11 +62,11 @@ impl SharedParams {
     }
 
     pub fn params(&self) -> &Params {
-        // нульова сторінка = коректні значення за замовчуванням (див. Params)
+        // zero page = valid defaults (see Params)
         unsafe { &*(self.view.Value as *const Params) }
     }
 
-    /// Робить відображення вічним (для APO: DLL живе до кінця процесу).
+    /// Makes the mapping permanent (for the APO: the DLL lives until the process exits).
     pub fn leak(self) -> &'static Params {
         let p = self.view.Value as *const Params;
         std::mem::forget(self);

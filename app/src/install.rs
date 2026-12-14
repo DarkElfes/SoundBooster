@@ -1,12 +1,12 @@
-//! Встановлення/видалення APO в систему (потребує прав адміністратора).
+//! Installs/removes the APO in the system (requires administrator rights).
 //!
-//! Що робиться:
-//! 1. файли → %ProgramFiles%\SoundBooster (exe + APO-DLL, вшита в exe);
-//! 2. реєстрація COM-класу та APO в HKLM\SOFTWARE\Classes;
-//! 3. для кожного пристрою виводу в FxProperties додається наш Endpoint Effect (EFX).
-//!    Попереднє значення (якщо було) зберігається в HKLM\SOFTWARE\SoundBooster\Backup;
-//! 4. служба SoundBoosterSvc (SYSTEM) — підхоплює нові пристрої автоматично;
-//! 5. перезапуск служби звуку Windows, щоб ефект завантажився.
+//! What it does:
+//! 1. files → %ProgramFiles%\SoundBooster (exe + APO DLL embedded in the exe);
+//! 2. registers the COM class and the APO in HKLM\SOFTWARE\Classes;
+//! 3. adds our Endpoint Effect (EFX) to FxProperties of every output device.
+//!    The previous value (if any) is saved in HKLM\SOFTWARE\SoundBooster\Backup;
+//! 4. SoundBoosterSvc service (SYSTEM) — picks up new devices automatically;
+//! 5. restarts the Windows audio service so the effect gets loaded.
 
 use booster_core::{APO_CLSID_STR, APO_DLL_NAME, APP_EXE_NAME, APP_NAME, HKLM_KEY, SERVICE_NAME};
 use std::ffi::OsString;
@@ -50,9 +50,9 @@ fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
     move |e| format!("{ctx}: {e}")
 }
 
-// ------------------------------------------------------------ привілеї та реєстр
+// ------------------------------------------------------------ privileges and registry
 
-/// SeBackup/SeRestore дозволяють писати в ключі аудіопристроїв, якими володіє TrustedInstaller.
+/// SeBackup/SeRestore allow writing to audio device keys owned by TrustedInstaller.
 pub fn enable_privileges() {
     unsafe {
         let mut token = HANDLE::default();
@@ -74,7 +74,7 @@ pub fn enable_privileges() {
     }
 }
 
-/// Відкриває/створює ключ HKLM у режимі backup/restore (в обхід ACL, потрібні привілеї).
+/// Opens/creates an HKLM key in backup/restore mode (bypasses ACLs, needs privileges).
 fn hklm_backup(path: &str) -> Res<RegKey> {
     let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     let mut h = HKEY::default();
@@ -91,7 +91,7 @@ fn hklm_backup(path: &str) -> Res<RegKey> {
             None,
         )
         .ok()
-        .map_err(|e| format!("реєстр {path}: {e}"))?;
+        .map_err(|e| format!("registry {path}: {e}"))?;
     }
     Ok(RegKey::predef(h.0 as _))
 }
@@ -111,7 +111,7 @@ fn multi_sz(items: &[&str]) -> RegValue {
     RegValue { bytes, vtype: REG_MULTI_SZ }
 }
 
-// ------------------------------------------------------------ стан
+// ------------------------------------------------------------ state
 
 pub fn install_dir() -> PathBuf {
     let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| r"C:\Program Files".into());
@@ -122,7 +122,7 @@ pub fn installed_exe() -> PathBuf {
     install_dir().join(APP_EXE_NAME)
 }
 
-/// Встановлено, якщо зареєстровано APO і є запис про встановлення.
+/// Installed if the APO is registered and the installation record exists.
 pub fn is_installed() -> bool {
     let apo = hklm().open_subkey(format!(r"{APO_REG}\{APO_CLSID_STR}")).is_ok();
     let dir: Option<String> = hklm().open_subkey(HKLM_KEY).and_then(|k| k.get_value("InstallDir")).ok();
@@ -147,7 +147,7 @@ fn endpoints() -> Res<Vec<Endpoint>> {
         .collect())
 }
 
-/// Чи стоїть наш ефект на пристрої (читання доступне без прав адміністратора).
+/// Whether our effect is set on the device (readable without admin rights).
 pub fn endpoint_has_apo(id: &str) -> bool {
     hklm()
         .open_subkey(format!(r"{RENDER}\{id}\FxProperties"))
@@ -156,9 +156,9 @@ pub fn endpoint_has_apo(id: &str) -> bool {
         .unwrap_or(false)
 }
 
-// ------------------------------------------------------------ пристрої
+// ------------------------------------------------------------ devices
 
-/// Додає наш EFX на всі пристрої виводу, де його ще немає. Повертає змінені пристрої.
+/// Adds our EFX to every output device that doesn't have it yet. Returns the changed devices.
 pub fn configure_endpoints() -> Res<Vec<Endpoint>> {
     let mut changed = Vec::new();
     for ep in endpoints()? {
@@ -167,7 +167,7 @@ pub fn configure_endpoints() -> Res<Vec<Endpoint>> {
         }
         let fx = hklm_backup(&format!(r"{RENDER}\{}\FxProperties", ep.id))?;
 
-        // резервна копія того, що стояло в слоті EFX (лише перший раз)
+        // back up whatever was in the EFX slot (first time only)
         let backup_path = format!(r"{HKLM_KEY}\Backup\{}", ep.id);
         if hklm().open_subkey(&backup_path).is_err() {
             let b = hklm_backup(&backup_path)?;
@@ -187,8 +187,8 @@ pub fn configure_endpoints() -> Res<Vec<Endpoint>> {
     Ok(changed)
 }
 
-/// Захисний режим: служба вимкнула ефект після збоїв audiodg.exe.
-/// Поки він увімкнений, ефект не додається на пристрої; скидається повторним встановленням.
+/// Safe mode: the service disabled the effect after audiodg.exe crashes.
+/// While it's on, the effect isn't added to devices; reinstalling resets it.
 pub fn safe_mode() -> bool {
     hklm().open_subkey(HKLM_KEY).and_then(|k| k.get_value::<u32, _>("SafeMode")).unwrap_or(0) != 0
 }
@@ -203,14 +203,14 @@ fn set_safe_mode(on: bool) -> Res<()> {
     }
 }
 
-/// Аварійне вимкнення: прибрати ефект з усіх пристроїв і перезапустити звук.
+/// Emergency shutdown: remove the effect from all devices and restart audio.
 pub fn enter_safe_mode() -> Res<()> {
     set_safe_mode(true)?;
     unconfigure_endpoints()?;
     restart_audio()
 }
 
-/// Прибирає наш EFX і повертає те, що було до встановлення.
+/// Removes our EFX and restores what was there before installation.
 fn unconfigure_endpoints() -> Res<()> {
     for ep in endpoints()? {
         let backup_path = format!(r"{HKLM_KEY}\Backup\{}", ep.id);
@@ -234,26 +234,26 @@ fn unconfigure_endpoints() -> Res<()> {
     Ok(())
 }
 
-// ------------------------------------------------------------ файли та COM
+// ------------------------------------------------------------ files and COM
 
 fn write_files(dir: &Path) -> Res<()> {
-    std::fs::create_dir_all(dir).map_err(err("створення папки"))?;
+    std::fs::create_dir_all(dir).map_err(err("creating folder"))?;
 
-    // APO-DLL: з exe (вшита) або поруч з exe
+    // APO DLL: from the exe (embedded) or next to the exe
     let dll_bytes = if !EMBEDDED_APO.is_empty() {
         EMBEDDED_APO.to_vec()
     } else {
         let near = std::env::current_exe().map_err(err("exe"))?.with_file_name(APO_DLL_NAME);
-        std::fs::read(&near).map_err(err("SoundBoosterApo.dll не знайдено"))?
+        std::fs::read(&near).map_err(err("SoundBoosterApo.dll not found"))?
     };
     let dll = dir.join(APO_DLL_NAME);
     if std::fs::write(&dll, &dll_bytes).is_err() {
-        // стара DLL завантажена в audiodg.exe — перейменовуємо (це дозволено) і пишемо нову
+        // the old DLL is loaded in audiodg.exe — rename it (allowed) and write the new one
         let old = dir.join(format!("{APO_DLL_NAME}.{}.old", std::process::id()));
-        std::fs::rename(&dll, &old).map_err(err("заміна DLL"))?;
-        std::fs::write(&dll, &dll_bytes).map_err(err("запис DLL"))?;
+        std::fs::rename(&dll, &old).map_err(err("replacing DLL"))?;
+        std::fs::write(&dll, &dll_bytes).map_err(err("writing DLL"))?;
     }
-    // прибираємо старі копії, які вже ніхто не тримає
+    // clean up old copies nobody holds anymore
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             if e.file_name().to_string_lossy().ends_with(".old") {
@@ -265,11 +265,11 @@ fn write_files(dir: &Path) -> Res<()> {
     let me = std::env::current_exe().map_err(err("exe"))?;
     let target = dir.join(APP_EXE_NAME);
     if !same_file(&me, &target) && std::fs::copy(&me, &target).is_err() {
-        // старий трей-застосунок ще запущений із Program Files — перейменовуємо його exe
-        // (Windows це дозволяє для запущених файлів) і кладемо новий
+        // the old tray app is still running from Program Files — rename its exe
+        // (Windows allows this for running files) and put the new one in place
         let old = dir.join(format!("{APP_EXE_NAME}.{}.old", std::process::id()));
-        std::fs::rename(&target, &old).map_err(err("заміна exe"))?;
-        std::fs::copy(&me, &target).map_err(err("копіювання exe"))?;
+        std::fs::rename(&target, &old).map_err(err("replacing exe"))?;
+        std::fs::copy(&me, &target).map_err(err("copying exe"))?;
     }
     Ok(())
 }
@@ -324,7 +324,7 @@ fn register_uninstall(dir: &Path) -> Res<()> {
     Ok(())
 }
 
-// ------------------------------------------------------------ служби
+// ------------------------------------------------------------ services
 
 fn wait_state(svc: &windows_service::service::Service, want: ServiceState, timeout: Duration) -> bool {
     let start = Instant::now();
@@ -348,7 +348,7 @@ fn stop_our_service() {
 
 fn install_service(dir: &Path) -> Res<()> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
-        .map_err(err("диспетчер служб"))?;
+        .map_err(err("service manager"))?;
     let info = ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(format!("{APP_NAME} Service")),
@@ -364,14 +364,14 @@ fn install_service(dir: &Path) -> Res<()> {
     let access = ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::STOP | ServiceAccess::CHANGE_CONFIG;
     let svc = match mgr.open_service(SERVICE_NAME, access) {
         Ok(svc) => {
-            svc.change_config(&info).map_err(err("оновлення служби"))?;
+            svc.change_config(&info).map_err(err("updating service"))?;
             svc
         }
-        Err(_) => mgr.create_service(&info, access).map_err(err("створення служби"))?,
+        Err(_) => mgr.create_service(&info, access).map_err(err("creating service"))?,
     };
-    let _ = svc.set_description("Додає ефект Sound Booster на нові аудіопристрої та зберігає параметри підсилення.");
+    let _ = svc.set_description("Adds the Sound Booster effect to new audio devices and keeps the boost parameters.");
     if !matches!(svc.query_status().map(|s| s.current_state), Ok(ServiceState::Running)) {
-        svc.start::<&str>(&[]).map_err(err("запуск служби"))?;
+        svc.start::<&str>(&[]).map_err(err("starting service"))?;
     }
     Ok(())
 }
@@ -385,13 +385,13 @@ fn remove_service() {
     }
 }
 
-/// Перезапуск аудіостеку Windows, щоб audiodg.exe завантажив нові ефекти.
+/// Restarts the Windows audio stack so audiodg.exe loads the new effects.
 ///
-/// Налаштування FxProperties кешує служба AudioEndpointBuilder, тому перезапуску
-/// лише Audiosrv недостатньо: зупиняємо Audiosrv → AudioEndpointBuilder,
-/// потім запускаємо у зворотному порядку.
+/// FxProperties are cached by the AudioEndpointBuilder service, so restarting
+/// only Audiosrv isn't enough: stop Audiosrv → AudioEndpointBuilder,
+/// then start them in reverse order.
 pub fn restart_audio() -> Res<()> {
-    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(err("диспетчер служб"))?;
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(err("service manager"))?;
     let access = ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::QUERY_STATUS;
     let audio = mgr.open_service("Audiosrv", access).map_err(err("Audiosrv"))?;
     let builder = mgr.open_service("AudioEndpointBuilder", access).map_err(err("AudioEndpointBuilder"))?;
@@ -401,25 +401,25 @@ pub fn restart_audio() -> Res<()> {
     let _ = builder.stop();
     wait_state(&builder, ServiceState::Stopped, Duration::from_secs(15));
 
-    // запуск може бути вже ініційовано самою системою — помилку start() ігноруємо
+    // the system may already have started it — ignore the start() error
     let _ = builder.start::<&str>(&[]);
     let builder_ok = wait_state(&builder, ServiceState::Running, Duration::from_secs(20));
     let _ = audio.start::<&str>(&[]);
     let audio_ok = wait_state(&audio, ServiceState::Running, Duration::from_secs(20));
     match (builder_ok, audio_ok) {
         (true, true) => Ok(()),
-        (false, _) => Err("служба AudioEndpointBuilder не запустилася після перезапуску".into()),
-        (_, false) => Err("служба звуку не запустилася після перезапуску".into()),
+        (false, _) => Err("AudioEndpointBuilder service did not start after restart".into()),
+        (_, false) => Err("audio service did not start after restart".into()),
     }
 }
 
-// ------------------------------------------------------------ публічні дії
+// ------------------------------------------------------------ public actions
 
 pub fn install() -> Res<()> {
     enable_privileges();
     prepare_log_dir();
     let dir = install_dir();
-    stop_our_service(); // інакше exe служби заблоковано
+    stop_our_service(); // otherwise the service exe is locked
     write_files(&dir)?;
     register_com(&dir)?;
     register_uninstall(&dir)?;
@@ -439,9 +439,9 @@ pub fn uninstall() -> Res<()> {
     let _ = hklm().delete_subkey_all(UNINSTALL_REG);
     let _ = hklm().delete_subkey_all(HKLM_KEY);
     let _ = crate::settings::apply_autostart(false);
-    restart_audio()?; // audiodg відпускає DLL
+    restart_audio()?; // audiodg releases the DLL
 
-    // файли: DLL вже вільна; exe може бути запущеним — видаляємо через cmd з паузою
+    // files: the DLL is free now; the exe may be running — delete via cmd with a delay
     let dir = install_dir();
     let _ = std::fs::remove_file(dir.join(APO_DLL_NAME));
     let cmd = format!("ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display());
@@ -450,19 +450,19 @@ pub fn uninstall() -> Res<()> {
     Ok(())
 }
 
-/// Папка журналу APO: audiodg.exe (LOCAL SERVICE) має право в ній писати.
+/// APO log folder: audiodg.exe (LOCAL SERVICE) may write to it.
 fn prepare_log_dir() {
     use std::os::windows::process::CommandExt;
     let dir = booster_core::LOG_DIR;
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::remove_file(Path::new(dir).join("apo.log")); // свіжий журнал після встановлення
+    let _ = std::fs::remove_file(Path::new(dir).join("apo.log")); // fresh log after installation
     let _ = std::process::Command::new("icacls")
         .args([dir, "/grant", "*S-1-1-0:(OI)(CI)M", "/grant", "*S-1-5-19:(OI)(CI)M", "/Q"])
         .creation_flags(0x0800_0000)
         .status();
 }
 
-/// Вшита в цей exe DLL відрізняється від встановленої (потрібне оновлення).
+/// The DLL embedded in this exe differs from the installed one (update needed).
 pub fn update_available() -> bool {
     if EMBEDDED_APO.is_empty() {
         return false;

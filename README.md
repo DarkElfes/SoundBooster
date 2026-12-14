@@ -1,89 +1,93 @@
-# Sound Booster (Rust)
+<img src="assets/icon.png" width="96" alt="Sound Booster icon">
 
-Відтворення логіки Letasoft Sound Booster: системне підсилення гучності до **1000%** без хрипу.
-Один `SoundBooster.exe`, без сторонніх програм і віртуальних кабелів.
+# Sound Booster
 
-## Як це працює
+System-wide volume boost for Windows up to **1000%** without distortion.
+A single `SoundBooster.exe` — no third-party drivers or virtual audio cables.
+
+## How it works
 
 ```
-програми → мікшер Windows → [наш APO-ефект в audiodg.exe: підсилення ×1..×5 + лімітер] → навушники / колонки
+apps → Windows mixer → [our APO effect in audiodg.exe: gain ×1..×10 + limiter] → headphones / speakers
                                         ▲
-                     спільна пам'ять (рівень, режим) ◄── трей-програма
+                     shared memory (level, mode) ◄── tray app
 ```
 
-- **APO (Audio Processing Object)** — `SoundBoosterApo.dll`, вшита в exe. Windows сама завантажує її в аудіосервіс як
-  *Endpoint Effect (EFX)* — ефект, через який проходить увесь змікшований звук пристрою.
-  Стандартні ефекти Microsoft (SFX/MFX) не зачіпаються: використовується вільний слот EFX.
-- **Лімітер з 5 мс «погляду вперед»** знижує коефіцієнт ще до того, як пік дійде до виходу, тому навіть 1000% не хрипить. Hold 10 мс не дає лімітеру модулювати хвилю баса.
-- **Служба `SoundBoosterSvc`** (SYSTEM) кожні 3 с перевіряє пристрої виводу й додає ефект на нові
-  (навушники, монітор, Bluetooth), а також тримає спільну пам'ять з параметрами.
-- **Трей-програма** лише керує: слайдер, гарячі клавіші, OSD. Коли її закрито, підсилення вимикається (як в оригіналі).
+- **APO (Audio Processing Object)** — `SoundBoosterApo.dll`, embedded in the exe. Windows loads it into the
+  audio service as an *Endpoint Effect (EFX)* that all mixed audio of the device passes through.
+  Microsoft's own effects (SFX/MFX) are left untouched: the free EFX slot is used.
+- **Limiter with a 5 ms lookahead** lowers the gain before a peak reaches the output, so even 1000% doesn't
+  distort. A 10 ms hold keeps the limiter from modulating bass waveforms.
+- **`SoundBoosterSvc` service** (SYSTEM) checks output devices every 3 s and adds the effect to new ones
+  (headphones, monitors, Bluetooth), and owns the shared memory with the parameters.
+- **Tray app** only controls things: slider, hotkeys, OSD. When it's closed, the boost is turned off.
 
-## Встановлення
+## Installation
 
-Запустіть `SoundBooster.exe`: при першому запуску він запропонує встановитися (запит UAC). Інсталятор:
+Download `SoundBooster.exe` from [Releases](../../releases) (or build it, see below) and run it. On first run it
+offers to install itself (UAC prompt). The installer:
 
-1. копіює себе в `C:\Program Files\SoundBooster` і розпаковує APO-DLL;
-2. реєструє APO (`HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects`);
-3. додає ефект на всі пристрої виводу; попередні значення слота EFX зберігає в `HKLM\SOFTWARE\SoundBooster\Backup`;
-4. встановлює й запускає службу, перезапускає аудіосервіс Windows (звук зникає на секунду).
+1. copies itself to `C:\Program Files\SoundBooster` and extracts the APO DLL;
+2. registers the APO (`HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects`);
+3. adds the effect to all output devices, backing up previous EFX slot values in `HKLM\SOFTWARE\SoundBooster\Backup`;
+4. installs and starts the service, restarts the Windows audio service (audio drops out for a second).
 
-Видалення: меню трею → «Видалити з системи…» або «Програми та компоненти». Пристрої повертаються до початкових налаштувань.
+Uninstall: tray menu → "Uninstall from system…" or "Apps & features". Devices are restored to their original settings.
 
-Ручні команди (з правами адміністратора): `SoundBooster.exe --install`, `SoundBooster.exe --uninstall`.
+Manual commands (as administrator): `SoundBooster.exe --install`, `SoundBooster.exe --uninstall`.
 
-Перевірка після встановлення: `powershell -ExecutionPolicy Bypass -File tools\check.ps1`. Скрипт тимчасово ставить 500%,
-відтворює тихий тон і показує, чи APO справді обробляє звук.
+Post-install check: `powershell -ExecutionPolicy Bypass -File tools\check.ps1`. The script temporarily sets 500%,
+plays a quiet tone and reports whether the APO is actually processing audio.
 
-## Можливості
+## Features
 
-| Як в оригіналі | Тут |
-|---|---|
-| Підсилення до 1000% для всієї системи | APO-ефект на кожному пристрої виводу |
-| Слайдер у треї | Клік по іконці: вікно у стилі shadcn/ui (світла/темна тема за Windows) — слайдер 100–1000%, пресети, режим, індикатор виходу й лімітера, статус ефекту |
-| Режими | **Чистий** (лімітер), **Super Boost** (компресор «вгору» + лімітер із запасом + м'який кліпер), **Без захисту** |
-| — | **Малі динаміки**: зріз басу < 120 Гц, який динаміки ноутбука не відтворюють, — звільнений запас іде на гучність |
-| Гарячі клавіші + OSD | `Ctrl+Alt+Up/Down` (крок налаштовується), `Ctrl+Alt+B` |
-| Автозапуск | так (за замовчуванням увімкнено) |
-| Нові пристрої підхоплюються автоматично | служба `SoundBoosterSvc` |
+- **Tray popup** in shadcn/ui style (light/dark following Windows): level slider 100–1000%, presets,
+  mode tabs, output and limiter meter, effect status.
+- **Modes**: **Clean** (limiter), **Super Boost** (upward compressor + limiter with headroom + soft clipper),
+  **Unprotected** (hard clipping).
+- **Small speakers**: cuts bass below 120 Hz that laptop speakers can't reproduce anyway; the freed headroom goes to loudness.
+- **Hotkeys + OSD**: `Ctrl+Alt+Up/Down` (configurable step), `Ctrl+Alt+B` toggles; recorded by pressing the combination.
+- **Autostart** with Windows (on by default).
+- **New devices** are picked up automatically by the `SoundBoosterSvc` service.
+- **Crash protection**: if audiodg.exe starts crashing (≥4 restarts per minute), the service removes the effect
+  from devices and restores audio; reinstalling clears the safe mode.
 
-## Збирання
+## Why loudness has a limit, and what Super Boost does about it
 
-```
-powershell -ExecutionPolicy Bypass -File build.ps1   # DLL (C++) + її тест, потім exe з вшитою DLL
-cargo test --workspace                                 # DSP, гучність, гарячі клавіші
-target\debug\SoundBooster.exe --preview              # показати вікна без впливу на систему (SOUNDBOOSTER_THEME=light|dark)
-```
+A digital signal can't exceed 0 dBFS. If a track is already mastered loud (as nearly all modern music is),
+a ×5 gain only drives it into the limiter: a peak limiter can't make audio louder than the waveform's own
+crest factor (~6–7 dB for a mix), so Clean mode gives about **+3 LU** and stops there. Going further requires
+changing the waveform shape or spectrum:
 
-Потрібно: Rust (MSVC) і Visual Studio з компонентами C++ та ATL.
-
-## Структура
-
-- `core/` — DSP (підсилення, лімітер, компресор) і спільна пам'ять між процесами
-- `apo-cpp/` — `SoundBoosterApo.dll` на C++/ATL: аудіоефект, який Windows завантажує в audiodg.exe.
-  C++ потрібен, бо аудіорушій створює APO через COM-агрегацію. Алгоритм — порт `core/src/dsp.rs`.
-  `test_apo.cpp` перевіряє DLL так, як її викликає Windows (з агрегацією)
-- Захист: якщо audiodg.exe починає падати (≥4 перезапуски за хвилину), служба сама
-  прибирає ефект з пристроїв і повертає звук; повторне встановлення знімає захисний режим
-- `app/` — `SoundBooster.exe`: трей-інтерфейс (`ui.rs`, малювання Direct2D у стилі shadcn — `gfx.rs`), інсталятор (`install.rs`), служба (`service.rs`)
-- `tools/check.ps1` — перевірка роботи після встановлення
-
-## Чому гучність має межу і що з нею робить Super Boost
-
-Цифровий сигнал не може перевищити 0 dBFS. Якщо трек уже зведений «гучно» (а сучасна музика майже вся така),
-підсилення ×5 лише заганяє його в лімітер: пік-лімітер не може зробити звук гучнішим за власний crest-фактор
-хвилі (~6–7 дБ для міксу), тому чистий режим дає приблизно **+3 LU** і далі не росте. Більше можна отримати
-лише зміною форми хвилі чи спектра:
-
-| Режим (музика, 500%) | Гучність | THD+N синуса |
+| Mode (music, 500%) | Loudness | Sine THD+N |
 |---|---|---|
-| Чистий | +3.2 LU | 0.05 % |
-| Чистий + малі динаміки (через динамік ноутбука) | +5.0 LU | 0.05 % |
-| Super Boost | +6.2 LU | ~17 % на синусі в насиченні, на музиці — лише піки |
-| Super Boost + малі динаміки (через динамік ноутбука) | +8.4 LU | — |
-| Без захисту (жорстке обрізання) | +8.6 LU | 28 % — звідси «шум» |
+| Clean | +3.2 LU | 0.05 % |
+| Clean + small speakers (through a laptop speaker) | +5.0 LU | 0.05 % |
+| Super Boost | +6.2 LU | ~17 % on a saturated sine; on music only peaks are affected |
+| Super Boost + small speakers (through a laptop speaker) | +8.4 LU | — |
+| Unprotected (hard clipping) | +8.6 LU | 28 % — hence the "noise" |
 
-На тихому контенті (фільми, стріми) підсилення майже лінійне: +12…+18 LU. Цифри відтворює
+On quiet content (movies, streams) the boost is nearly linear: +12…+18 LU. The numbers come from
 `cargo test -p booster-core --release --test loudness -- --nocapture`.
 
-Порада: тримайте гучність Windows на 100%, а рівень регулюйте тут — так запас не губиться.
+Tip: keep the Windows volume at 100% and adjust the level here, so no headroom is lost.
+
+## Building
+
+```
+powershell -ExecutionPolicy Bypass -File build.ps1   # C++ DLL + its test, then the exe with the DLL embedded
+cargo test --workspace                                 # DSP, loudness, hotkeys
+target\debug\SoundBooster.exe --preview              # show the windows without touching the system (SOUNDBOOSTER_THEME=light|dark)
+```
+
+Requires Rust (MSVC) and Visual Studio with the C++ and ATL components.
+
+## Layout
+
+- `core/` — DSP (gain, limiter, compressor, clipper) and cross-process shared memory
+- `apo-cpp/` — `SoundBoosterApo.dll` in C++/ATL: the audio effect Windows loads into audiodg.exe.
+  C++ is needed because the audio engine creates APOs via COM aggregation. The algorithm is a port of `core/src/dsp.rs`.
+  `test_apo.cpp` tests the DLL the way Windows calls it (with aggregation)
+- `app/` — `SoundBooster.exe`: tray UI (`ui.rs`, Direct2D drawing in shadcn style — `gfx.rs`, icons — `glyph.rs`),
+  installer (`install.rs`), service (`service.rs`)
+- `tools/check.ps1` — post-install check, `tools/diag.ps1` — APO diagnostics

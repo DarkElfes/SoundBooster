@@ -1,5 +1,5 @@
-//! Малювання у стилі shadcn/ui: Direct2D + DirectWrite, палітра zinc, світла/темна тема за Windows.
-//! Координати — у DIP (1/96 дюйма): рендер-таргет отримує DPI монітора й масштабує сам.
+//! shadcn/ui-style drawing: Direct2D + DirectWrite, zinc palette, light/dark theme following Windows.
+//! Coordinates are in DIPs (1/96 inch): the render target gets the monitor DPI and scales itself.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-// ------------------------------------------------------------------ кольори й тема
+// ------------------------------------------------------------------ colors and theme
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Color(pub f32, pub f32, pub f32, pub f32);
@@ -24,11 +24,11 @@ impl Color {
     pub fn alpha(self, a: f32) -> Self {
         Color(self.0, self.1, self.2, self.3 * a)
     }
-    /// Змішування з іншим кольором (t = 0 → self, 1 → other).
+    /// Mix with another color (t = 0 → self, 1 → other).
     pub fn mix(self, o: Color, t: f32) -> Self {
         Color(self.0 + (o.0 - self.0) * t, self.1 + (o.1 - self.1) * t, self.2 + (o.2 - self.2) * t, self.3 + (o.3 - self.3) * t)
     }
-    /// COLORREF (0x00BBGGRR) для DWM.
+    /// COLORREF (0x00BBGGRR) for DWM.
     pub fn colorref(self) -> u32 {
         let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
         c(self.0) | (c(self.1) << 8) | (c(self.2) << 16)
@@ -38,7 +38,7 @@ impl Color {
     }
 }
 
-/// Токени shadcn/ui (тема zinc).
+/// shadcn/ui tokens (zinc theme).
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub dark: bool,
@@ -96,8 +96,8 @@ impl Theme {
         }
     }
 
-    /// Тема застосунків Windows (Параметри → Персоналізація → Кольори).
-    /// `SOUNDBOOSTER_THEME=light|dark` перевизначає (для розробки інтерфейсу).
+    /// Windows app theme (Settings → Personalization → Colors).
+    /// `SOUNDBOOSTER_THEME=light|dark` overrides it (for UI development).
     pub fn system() -> Self {
         match std::env::var("SOUNDBOOSTER_THEME").as_deref() {
             Ok("light") => return Self::light(),
@@ -117,7 +117,7 @@ impl Theme {
     }
 }
 
-// ------------------------------------------------------------------ геометрія
+// ------------------------------------------------------------------ geometry
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Rect {
@@ -151,7 +151,7 @@ impl Rect {
     }
 }
 
-// ------------------------------------------------------------------ шрифти
+// ------------------------------------------------------------------ fonts
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Font {
@@ -174,7 +174,7 @@ pub enum Align {
     Right,
 }
 
-/// Гліфи Segoe Fluent Icons / Segoe MDL2 Assets.
+/// Segoe Fluent Icons / Segoe MDL2 Assets glyphs.
 pub mod icon {
     pub const SETTINGS: &str = "\u{E713}";
     pub const VOLUME: &str = "\u{E767}";
@@ -240,7 +240,7 @@ fn text_format(font: Font, size: f32, weight: Weight) -> Option<IDWriteTextForma
             Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
         };
         let fmt = unsafe {
-            s.dw.CreateTextFormat(&s.families[&font], None, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &HSTRING::from("uk-UA"))
+            s.dw.CreateTextFormat(&s.families[&font], None, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &HSTRING::from("en-US"))
                 .ok()?
         };
         s.formats.insert(key, fmt.clone());
@@ -249,9 +249,9 @@ fn text_format(font: Font, size: f32, weight: Weight) -> Option<IDWriteTextForma
     .flatten()
 }
 
-// ------------------------------------------------------------------ поверхня вікна
+// ------------------------------------------------------------------ window surface
 
-/// Рендер-таргет одного вікна. Створюється при першому малюванні, перестворюється після втрати пристрою.
+/// Render target of one window. Created on first paint, recreated after device loss.
 #[derive(Default)]
 pub struct Surface {
     rt: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
@@ -266,7 +266,7 @@ impl Surface {
         }
     }
 
-    /// Малює вміст вікна; `dpi` — поточний DPI вікна (96 = 100%).
+    /// Paints the window contents; `dpi` is the window's current DPI (96 = 100%).
     pub fn paint(&mut self, hwnd: HWND, dpi: f32, theme: &Theme, f: impl FnOnce(&Canvas)) {
         if self.rt.is_none() {
             self.rt = Self::create(hwnd);
@@ -281,7 +281,7 @@ impl Surface {
             rt.EndDraw(None, None).is_ok()
         };
         if !ok {
-            self.rt = None; // D2DERR_RECREATE_TARGET: наступного разу створимо заново
+            self.rt = None; // D2DERR_RECREATE_TARGET: recreate next time
         }
     }
 
@@ -312,7 +312,7 @@ impl Surface {
     }
 }
 
-// ------------------------------------------------------------------ полотно
+// ------------------------------------------------------------------ canvas
 
 pub struct Canvas<'a> {
     rt: &'a ID2D1HwndRenderTarget,
@@ -333,7 +333,7 @@ impl Canvas<'_> {
         }
     }
 
-    /// Рамка всередині `r` (як CSS border).
+    /// Border inside `r` (like a CSS border).
     pub fn stroke(&self, r: Rect, radius: f32, c: Color, width: f32) {
         let r = r.inset(width / 2.0);
         unsafe {
@@ -360,7 +360,7 @@ impl Canvas<'_> {
         self.fill(Rect::new(x0, y, x1 - x0, 1.0), 0.0, c);
     }
 
-    /// Однорядковий текст, вертикально по центру `r`.
+    /// Single-line text, vertically centered in `r`.
     #[allow(clippy::too_many_arguments)]
     pub fn text(&self, s: &str, r: Rect, font: Font, size: f32, weight: Weight, c: Color, align: Align) {
         let Some(fmt) = text_format(font, size, weight) else { return };
@@ -377,7 +377,7 @@ impl Canvas<'_> {
         }
     }
 
-    /// Ширина однорядкового тексту, DIP.
+    /// Width of single-line text, DIP.
     pub fn measure(&self, s: &str, font: Font, size: f32, weight: Weight) -> f32 {
         let Some(fmt) = text_format(font, size, weight) else { return 0.0 };
         let w: Vec<u16> = s.encode_utf16().collect();
@@ -395,8 +395,8 @@ impl Canvas<'_> {
 
 // ------------------------------------------------------------------ DWM
 
-/// Заокруглені кути й колір рамки (Windows 11), темний заголовок. На Windows 10 тихо ігнорується.
-/// Повертає true, якщо система заокруглює кути сама.
+/// Rounded corners and border color (Windows 11), dark title bar. Silently ignored on Windows 10.
+/// Returns true if the system rounds the corners itself.
 pub fn style_window(hwnd: HWND, theme: &Theme, caption: bool) -> bool {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: i32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: i32 = 33;
