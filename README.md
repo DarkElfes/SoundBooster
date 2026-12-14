@@ -91,3 +91,7 @@ Requires Rust (MSVC) and Visual Studio with the C++ and ATL components.
 - `app/` — `SoundBooster.exe`: tray UI (`ui.rs`, Direct2D drawing in shadcn style — `gfx.rs`, icons — `glyph.rs`),
   installer (`install.rs`), service (`service.rs`)
 - `tools/check.ps1` — post-install check, `tools/diag.ps1` — APO diagnostics
+
+## License
+
+MIT — see [LICENSE](LICENSE).
