@@ -11,6 +11,8 @@ pub struct Settings {
     pub mode: BoostMode,
     pub start_with_windows: bool,
     pub show_osd: bool,
+    /// Зріз низьких для малих динаміків (ноутбук): звільняє запас під гучність.
+    pub small_speakers: bool,
     pub hotkey_up: String,
     pub hotkey_down: String,
     pub hotkey_toggle: String,
@@ -25,6 +27,7 @@ impl Default for Settings {
             mode: BoostMode::Limiter,
             start_with_windows: true,
             show_osd: true,
+            small_speakers: false,
             hotkey_up: "Ctrl+Alt+Up".into(),
             hotkey_down: "Ctrl+Alt+Down".into(),
             hotkey_toggle: "Ctrl+Alt+B".into(),

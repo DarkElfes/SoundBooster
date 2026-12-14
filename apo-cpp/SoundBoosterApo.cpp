@@ -53,13 +53,16 @@ struct Params {
     std::atomic<uint32_t> mode;           // 0 limiter, 1 superboost, 2 raw
     std::atomic<float> meter_peak;
     std::atomic<float> meter_gr_db;
-    uint32_t _pad;
+    std::atomic<uint32_t> flags;          // біти FLAG_*
+
     std::atomic<uint64_t> heartbeat;
     std::atomic<uint32_t> instances;
     std::atomic<uint32_t> diag[15];
 };
 static_assert(sizeof(Params) == 96, "Params layout must match core/src/dsp.rs");
+static_assert(offsetof(Params, flags) == 20, "layout");
 static_assert(offsetof(Params, heartbeat) == 24, "layout");
+static constexpr uint32_t FLAG_SMALL_SPEAKERS = 1;
 static_assert(offsetof(Params, instances) == 32, "layout");
 static_assert(offsetof(Params, diag) == 36, "layout");
 
@@ -122,8 +125,7 @@ static Params& P() {
             s = &local;
             // для тестів: SOUNDBOOSTER_TEST_PERCENT=500
             wchar_t buf[16];
-            if (GetEnvironmentVariableW(L"SOUNDBOOSTER_TEST_PERCENT", buf, 16)) s->boost_percent = _wtoi(buf);
-        }
+            if (GetEnvironmentVariableW(L"SOUNDBOOSTER_TEST_PERCENT", buf, 16)) s->boost_percent = _wtoi(buf);        }
         s->diag[diag::HOST_PID] = GetCurrentProcessId();
         return s;
     }();
@@ -133,44 +135,96 @@ static Params& P() {
 static void Count(int i) { P().diag[i].fetch_add(1, std::memory_order_relaxed); }
 
 // ------------------------------------------------------------------ DSP (порт core/src/dsp.rs)
+// Константи й порядок обчислень мають збігатися з Rust-версією: її покривають тести гучності.
+
+namespace dsp {
+constexpr float CEILING = 0.97f;
+constexpr float HOLD_MS = 10.0f;
+constexpr float RELEASE_MS = 80.0f;
+constexpr float UP_TARGET_DB = -16.0f;
+constexpr float UP_AMOUNT = 0.5f;
+constexpr float UP_MAX_DB = 12.0f;
+constexpr float UP_GATE_DB = -60.0f;
+constexpr float CLIP_HEADROOM_DB = 4.0f;
+constexpr float CLIP_KNEE = 0.85f;
+constexpr float HPF_HZ = 120.0f;
+
+inline float Coef(float sr, float ms) { return std::exp(-1.0f / (sr * ms / 1000.0f)); }
+
+// лінійно до CLIP_KNEE*стеля, далі tanh-коліно до стелі (неперервна похідна)
+inline float SoftClip(float x) {
+    float u = std::fabs(x) / CEILING;
+    if (u <= CLIP_KNEE) return x;
+    const float r = 1.0f - CLIP_KNEE;
+    float y = CLIP_KNEE + r * std::tanh((u - CLIP_KNEE) / r);
+    return std::copysign(y * CEILING, x);
+}
+
+inline float UpwardDb(float levelDb) {
+    if (levelDb < UP_GATE_DB) return 0.0f;
+    float v = (UP_TARGET_DB - levelDb) * UP_AMOUNT;
+    return v < 0.0f ? 0.0f : (v > UP_MAX_DB ? UP_MAX_DB : v);
+}
+}  // namespace dsp
 
 class BoostProcessor {
 public:
     static constexpr uint32_t LOOKAHEAD_MS = 5;
 
     BoostProcessor(uint32_t rate, uint32_t channels) {
-        float sr = (float)(rate < 8000 ? 8000 : rate);
+        using namespace dsp;
+        const uint32_t r = rate < 8000 ? 8000 : rate;
+        const float sr = (float)r;
         ch_ = channels ? channels : 1;
-        look_ = (size_t)((rate < 8000 ? 8000 : rate) * LOOKAHEAD_MS / 1000);
+        look_ = (size_t)(r * LOOKAHEAD_MS / 1000);
         if (look_ < 1) look_ = 1;
+        window_ = look_ + (size_t)(sr * HOLD_MS / 1000.0f);
         delay_.assign(look_ * ch_, 0.0f);
-        dqVal_.assign(look_ + 2, 0.0f);
-        dqIdx_.assign(look_ + 2, 0);
+        dqVal_.assign(window_ + 2, 0.0f);
+        dqIdx_.assign(window_ + 2, 0);
+        hpState_.assign(ch_ * 4, 0.0f);
+        // Butterworth high-pass 2-го порядку (RBJ cookbook, Q = 1/sqrt2)
+        const float w0 = 2.0f * 3.14159265358979f * HPF_HZ / sr;
+        const float alpha = std::sin(w0) * 0.70710678118654752f;
+        const float cw = std::cos(w0), a0 = 1.0f + alpha;
+        hp_[0] = (1.0f + cw) / 2.0f / a0;
+        hp_[1] = -(1.0f + cw) / a0;
+        hp_[2] = (1.0f + cw) / 2.0f / a0;
+        hp_[3] = -2.0f * cw / a0;
+        hp_[4] = (1.0f - alpha) / a0;
         attack_ = std::exp(-1.0f / (look_ * 0.3f));
-        release_ = std::exp(-1.0f / (sr * 0.2f));
-        gainCoef_ = std::exp(-1.0f / (sr * 0.03f));
-        compAtt_ = std::exp(-1.0f / (sr * 0.01f));
-        compRel_ = std::exp(-1.0f / (sr * 0.25f));
+        release_ = Coef(sr, RELEASE_MS);
+        gainCoef_ = Coef(sr, 30.0f);
+        detAtt_ = Coef(sr, 10.0f);
+        detRel_ = Coef(sr, 300.0f);
+        upFall_ = Coef(sr, 10.0f);
+        upRise_ = Coef(sr, 500.0f);
         Reset();
         smooth_ = 1.0f;
     }
 
     void Reset() {
         std::fill(delay_.begin(), delay_.end(), 0.0f);
+        std::fill(hpState_.begin(), hpState_.end(), 0.0f);
         dPos_ = dqHead_ = dqCount_ = 0;
         frame_ = 0;
         limGain_ = 1.0f;
-        compEnv_ = 0.0f;
+        upMs_ = 0.0f;
+        upGain_ = 1.0f;
     }
 
     // Обробка інтерлівованого буфера на місці. Без виділення пам'яті та блокувань.
     void Process(float* buf, size_t frames) {
+        using namespace dsp;
         Params& p = P();
         const bool on = p.disabled.load(std::memory_order_relaxed) == 0;
         uint32_t pct = p.boost_percent.load(std::memory_order_relaxed);
-        float g0 = on ? (pct == 0 ? 1.0f : (float)(pct > 1000 ? 1000 : pct) / 100.0f) : 1.0f;
-        uint32_t mode = p.mode.load(std::memory_order_relaxed);
+        const float g0 = on ? (pct == 0 ? 1.0f : (float)(pct > 1000 ? 1000 : pct) / 100.0f) : 1.0f;
+        uint32_t mode = on ? p.mode.load(std::memory_order_relaxed) : 0;
         if (mode > 2) mode = 0;
+        const bool hpf = on && (p.flags.load(std::memory_order_relaxed) & FLAG_SMALL_SPEAKERS) != 0;
+        const bool sup = mode == 1;
+        const float limCeiling = sup ? CEILING * std::pow(10.0f, CLIP_HEADROOM_DB / 20.0f) : CEILING;
         const size_t cap = dqVal_.size();
         float pk = 0.0f, minG = 1.0f;
 
@@ -179,21 +233,20 @@ public:
             smooth_ = g0 + (smooth_ - g0) * gainCoef_;
             float g = smooth_;
 
-            if (on && mode == 1) {
-                // рівень ПІСЛЯ підсилення: компресор підтягує тихе і стискає гучне,
-                // а lookahead-лімітер далі не дає перевищити стелю => щільніший і гучніший звук
-                float lvl = 0.0f;
-                for (size_t c = 0; c < ch_; ++c) lvl = std::fmax(lvl, std::fabs(fr[c]) * g);
-                float k = lvl > compEnv_ ? compAtt_ : compRel_;
-                compEnv_ = lvl + (compEnv_ - lvl) * k;
-                // компресор лише ДОДАЄ гучність (ніколи не тихіше за звичайний режим);
-                // піки над стелею прибирає lookahead-лімітер нижче
-                float up = COMP_MAKEUP;
-                if (compEnv_ > COMP_THRESHOLD) up *= std::pow(compEnv_ / COMP_THRESHOLD, 1.0f / COMP_RATIO - 1.0f);
-                g *= std::fmax(up, 1.0f);
+            if (hpf) {
+                for (size_t c = 0; c < ch_; ++c) {
+                    float* s = &hpState_[c * 4];
+                    float x = fr[c];
+                    float y = hp_[0] * x + hp_[1] * s[0] + hp_[2] * s[1] - hp_[3] * s[2] - hp_[4] * s[3];
+                    s[1] = s[0];
+                    s[0] = x;
+                    s[3] = s[2];
+                    s[2] = y;
+                    fr[c] = y;
+                }
             }
 
-            if (on && mode == 2) {
+            if (mode == 2) {
                 for (size_t c = 0; c < ch_; ++c) {
                     float v = fr[c] * g;
                     v = v > 1.0f ? 1.0f : (v < -1.0f ? -1.0f : v);
@@ -201,6 +254,19 @@ public:
                     pk = std::fmax(pk, std::fabs(v));
                 }
                 continue;
+            }
+
+            if (sup) {
+                // компресор «вгору»: тихе підтягується до цілі, гучне проходить без змін
+                float ms = 0.0f;
+                for (size_t c = 0; c < ch_; ++c) ms += fr[c] * fr[c];
+                ms = ms / (float)ch_ * g * g;
+                float k = ms > upMs_ ? detAtt_ : detRel_;
+                upMs_ = ms + (upMs_ - ms) * k;
+                float target = std::pow(10.0f, UpwardDb(10.0f * std::log10(upMs_ + 1e-12f)) / 20.0f);
+                k = target < upGain_ ? upFall_ : upRise_;
+                upGain_ = target + (upGain_ - target) * k;
+                g *= upGain_;
             }
 
             // 1) підсилення -> лінія затримки, на вихід кадр 5 мс тому
@@ -214,9 +280,9 @@ public:
             }
             dPos_ = (dPos_ + 1) % look_;
 
-            // 2) потрібний коефіцієнт + ковзний мінімум по вікну look
-            float req = framePeak > CEILING ? CEILING / framePeak : 1.0f;
-            while (dqCount_ > 0 && dqIdx_[dqHead_] + look_ < frame_) {
+            // 2) потрібний коефіцієнт + ковзний мінімум по вікну lookahead + hold
+            float req = framePeak > limCeiling ? limCeiling / framePeak : 1.0f;
+            while (dqCount_ > 0 && dqIdx_[dqHead_] + window_ < frame_) {
                 dqHead_ = (dqHead_ + 1) % cap;
                 --dqCount_;
             }
@@ -232,9 +298,10 @@ public:
             limGain_ = target + (limGain_ - target) * k;
             minG = std::fmin(minG, limGain_);
 
-            // 3) лімітер + запобіжне обрізання
+            // 3) лімітер, (Super Boost) м'який кліпер, запобіжне обрізання
             for (size_t c = 0; c < ch_; ++c) {
                 float v = fr[c] * limGain_;
+                if (sup) v = SoftClip(v);
                 v = v > CEILING ? CEILING : (v < -CEILING ? -CEILING : v);
                 fr[c] = v;
                 pk = std::fmax(pk, std::fabs(v));
@@ -249,17 +316,13 @@ public:
     uint32_t Channels() const { return (uint32_t)ch_; }
 
 private:
-    static constexpr float CEILING = 0.97f;
-    static constexpr float COMP_THRESHOLD = 0.25f;
-    static constexpr float COMP_RATIO = 4.0f;
-    static constexpr float COMP_MAKEUP = 2.0f;
-
-    size_t ch_ = 1, look_ = 1, dPos_ = 0, dqHead_ = 0, dqCount_ = 0;
+    size_t ch_ = 1, look_ = 1, window_ = 1, dPos_ = 0, dqHead_ = 0, dqCount_ = 0;
     uint64_t frame_ = 0;
-    std::vector<float> delay_, dqVal_;
+    std::vector<float> delay_, dqVal_, hpState_;
     std::vector<uint64_t> dqIdx_;
-    float limGain_ = 1, smooth_ = 1, compEnv_ = 0;
-    float attack_ = 0, release_ = 0, gainCoef_ = 0, compAtt_ = 0, compRel_ = 0;
+    float hp_[5] = {};
+    float limGain_ = 1, smooth_ = 1, upMs_ = 0, upGain_ = 1;
+    float attack_ = 0, release_ = 0, gainCoef_ = 0, detAtt_ = 0, detRel_ = 0, upFall_ = 0, upRise_ = 0;
 };
 
 // ------------------------------------------------------------------ формати

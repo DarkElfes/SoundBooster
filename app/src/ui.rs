@@ -567,7 +567,8 @@ impl App {
     fn push_params(&self) {
         self.with(|st| {
             if let Some(sh) = &st.shared {
-                sh.params().apply(st.s.boost_percent, st.s.enabled && !st.exiting, st.s.mode);
+                let fl = if st.s.small_speakers { booster_core::dsp::flags::SMALL_SPEAKERS } else { 0 };
+                sh.params().apply(st.s.boost_percent, st.s.enabled && !st.exiting, st.s.mode, fl);
             }
         });
     }
