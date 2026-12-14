@@ -1,0 +1,21 @@
+[package]
+name = "sound-booster"
+version = "0.2.0"
+edition = "2021"
+
+[[bin]]
+name = "SoundBooster"
+path = "src/main.rs"
+
+[dependencies]
+booster-core = { path = "../core" }
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["tray-notification", "message-window", "menu", "trackbar", "progress-bar", "combobox", "animation-timer"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.52"
+windows-service = "0.7"
+windows = { workspace = true }
+windows-core = { workspace = true }
+
+[build-dependencies]
+embed-manifest = "1.4"
