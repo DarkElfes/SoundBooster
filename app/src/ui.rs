@@ -1,20 +1,28 @@
-//! Інтерфейс: іконка в треї, меню, спливаюче вікно зі слайдером, OSD, налаштування.
-//! Сам звук обробляє APO в audiodg.exe — тут лише керування через спільну пам'ять.
+//! Інтерфейс: іконка в треї, меню, спливаюче вікно, OSD, налаштування.
+//! Вікна намальовані самостійно (Direct2D, див. `gfx.rs`) у стилі shadcn/ui; nwg дає лише
+//! самі вікна, трей, меню й цикл повідомлень. Звук обробляє APO в audiodg.exe —
+//! тут лише керування через спільну пам'ять.
 
+use crate::gfx::{self, icon, Align, Canvas, Color, Font, Rect, Theme, Weight};
 use crate::settings::{self, Settings};
-use crate::{hotkeys, icon, install};
-use booster_core::dsp::BoostMode;
+use crate::{hotkeys, install};
+use booster_core::dsp::{flags, BoostMode};
 use booster_core::shared::SharedParams;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -22,21 +30,118 @@ const HK_UP: i32 = 1;
 const HK_DOWN: i32 = 2;
 const HK_TOGGLE: i32 = 3;
 const PRESETS: [u32; 8] = [100, 150, 200, 300, 500, 700, 850, 1000];
+const POPUP_PRESETS: [u32; 5] = [100, 200, 300, 500, 1000];
 const MIN_LEVEL: u32 = 100;
 const MAX_LEVEL: u32 = 1000;
 const APP: &str = "Sound Booster";
+
+// розміри вікон, DIP
+const POPUP_W: f32 = 320.0;
+const POPUP_H: f32 = 444.0;
+const SW_W: f32 = 460.0;
+const SW_H: f32 = 572.0;
+const OSD_W: f32 = 240.0;
+const OSD_H: f32 = 78.0;
+const PAD: f32 = 16.0;
+const SLIDER: Rect = Rect::new(PAD, 120.0, POPUP_W - 2.0 * PAD, 20.0);
+const THUMB_R: f32 = 8.0;
+
+// повідомлення Win32
+const WM_ACTIVATE_: u32 = 0x0006;
+const WM_PAINT_: u32 = 0x000F;
+const WM_CLOSE_: u32 = 0x0010;
+const WM_ERASEBKGND_: u32 = 0x0014;
+const WM_SIZE_: u32 = 0x0005;
+const WM_ENDSESSION_: u32 = 0x0016;
+const WM_SETTINGCHANGE_: u32 = 0x001A;
+const WM_KEYDOWN_: u32 = 0x0100;
+const WM_KEYUP_: u32 = 0x0101;
+const WM_CHAR_: u32 = 0x0102;
+const WM_SYSKEYDOWN_: u32 = 0x0104;
+const WM_SYSKEYUP_: u32 = 0x0105;
+const WM_SYSCHAR_: u32 = 0x0106;
+const WM_MOUSEMOVE_: u32 = 0x0200;
+const WM_LBUTTONDOWN_: u32 = 0x0201;
+const WM_LBUTTONUP_: u32 = 0x0202;
+const WM_MOUSEWHEEL_: u32 = 0x020A;
+const WM_CAPTURECHANGED_: u32 = 0x0215;
+const WM_MOUSELEAVE_: u32 = 0x02A3;
+const WM_DPICHANGED_: u32 = 0x02E0;
+
+/// Інтерактивні елементи намальованих вікон.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    // спливаюче вікно
+    Enabled,
+    Slider,
+    Preset(usize),
+    Mode(usize),
+    SmallSpeakers,
+    Settings,
+    Sound,
+    // налаштування
+    Autostart,
+    Osd,
+    StepDown,
+    StepUp,
+    Hotkey(usize),
+    HotkeyClear(usize),
+    Save,
+    Cancel,
+}
+
+/// Стан взаємодії з намальованим вікном: області елементів з останнього малювання, наведення, натискання.
+#[derive(Default)]
+struct View {
+    regions: Vec<(Rect, Hit)>,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    tracking: bool,
+    /// Система сама заокруглює кути (Windows 11) — свою рамку не малюємо.
+    rounded: bool,
+}
+
+impl View {
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.regions.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Ok,
+    Idle,
+    Warn,
+}
+
+/// Чернетка налаштувань, поки відкрите вікно.
+struct Draft {
+    s: Settings,
+    capture: Option<usize>,
+    capture_mods: u32,
+    error: Option<String>,
+}
 
 struct State {
     s: Settings,
     shared: Option<SharedParams>,
     icon: HICON,
     status: String,
+    tone: Tone,
+    theme: Theme,
     popup_hidden_at: Instant,
     osd_until: Option<Instant>,
+    osd_text: String,
     save_at: Option<Instant>,
     next_status: Instant,
     last_heartbeat: u64,
+    meter: (f32, f32),
+    dragging: bool,
     exiting: bool,
+    draft: Draft,
+    pv: View,
+    sv: View,
+    ov: View,
 }
 
 #[derive(Default)]
@@ -51,6 +156,7 @@ pub struct App {
     mi_levels: Vec<nwg::MenuItem>,
     mi_modes_menu: nwg::Menu,
     mi_modes: Vec<nwg::MenuItem>,
+    mi_small: nwg::MenuItem,
     mi_settings: nwg::MenuItem,
     mi_sound: nwg::MenuItem,
     mi_reinstall: nwg::MenuItem,
@@ -58,63 +164,94 @@ pub struct App {
     mi_exit: nwg::MenuItem,
     seps: Vec<nwg::MenuSeparator>,
 
-    font_big: nwg::Font,
-    font_title: nwg::Font,
-    font_small: nwg::Font,
-
     popup: nwg::Window,
-    p_labels: Vec<nwg::Label>,
-    p_value: nwg::Label,
-    p_status: nwg::Label,
-    p_gr: nwg::Label,
-    p_slider: nwg::TrackBar,
-    p_meter: nwg::ProgressBar,
-    p_enabled: nwg::CheckBox,
-    p_settings: nwg::Button,
-
     osd: nwg::Window,
-    osd_label: nwg::Label,
-
     sw: nwg::Window,
-    sw_labels: Vec<nwg::Label>,
-    sw_mode: nwg::ComboBox<String>,
-    sw_step: nwg::TextInput,
-    sw_hk_up: nwg::TextInput,
-    sw_hk_down: nwg::TextInput,
-    sw_hk_toggle: nwg::TextInput,
-    sw_autostart: nwg::CheckBox,
-    sw_osd: nwg::CheckBox,
-    sw_ok: nwg::Button,
-    sw_cancel: nwg::Button,
+    surf_popup: RefCell<gfx::Surface>,
+    surf_osd: RefCell<gfx::Surface>,
+    surf_sw: RefCell<gfx::Surface>,
 
     handlers: RefCell<Vec<nwg::EventHandler>>,
     raw: RefCell<Vec<nwg::RawEventHandler>>,
     st: RefCell<Option<State>>,
     busy: Cell<bool>,
-    updating: Cell<bool>,
+    /// `--preview`: лише показ вікон, без впливу на систему.
+    preview: Cell<bool>,
+    /// `--preview-offscreen`: вікна за межами екрана й без активації (для скріншотів через PrintWindow).
+    offscreen: Cell<bool>,
     quit: Cell<bool>,
 }
+
+// ------------------------------------------------------------------ дрібниці Win32
 
 fn hwnd(h: &nwg::ControlHandle) -> HWND {
     HWND(h.hwnd().map(|p| p as *mut core::ffi::c_void).unwrap_or(std::ptr::null_mut()))
 }
 
-fn font(family: &str, size: u32, weight: u32) -> nwg::Font {
-    let mut f = nwg::Font::default();
-    let _ = nwg::Font::builder().family(family).size(size).weight(weight).build(&mut f);
-    f
-}
-
-fn checked(c: &nwg::CheckBox) -> bool {
-    c.check_state() == nwg::CheckBoxState::Checked
-}
-
-fn check_state(v: bool) -> nwg::CheckBoxState {
-    if v {
-        nwg::CheckBoxState::Checked
-    } else {
-        nwg::CheckBoxState::Unchecked
+fn invalidate(h: HWND) {
+    unsafe {
+        let _ = InvalidateRect(h, None, false);
     }
+}
+
+fn scale_of(h: HWND) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(h) };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+fn monitor_scale(pt: POINT, primary: bool) -> f32 {
+    let (mut x, mut y) = (96u32, 96u32);
+    unsafe {
+        let flag = if primary { MONITOR_DEFAULTTOPRIMARY } else { MONITOR_DEFAULTTONEAREST };
+        let _ = GetDpiForMonitor(MonitorFromPoint(pt, flag), MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    x.max(96) as f32 / 96.0
+}
+
+/// Координати миші з LPARAM у DIP.
+fn mouse_dip(h: HWND, l: isize) -> (f32, f32) {
+    let s = scale_of(h);
+    ((l & 0xFFFF) as i16 as f32 / s, ((l >> 16) & 0xFFFF) as i16 as f32 / s)
+}
+
+fn track_leave(h: HWND, view: &mut View) {
+    if !view.tracking {
+        let mut t = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: h,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            let _ = TrackMouseEvent(&mut t);
+        }
+        view.tracking = true;
+    }
+}
+
+fn key_down(vk: i32) -> bool {
+    unsafe { GetKeyState(vk) < 0 }
+}
+
+fn current_mods() -> u32 {
+    let mut m = 0;
+    if key_down(0x11) {
+        m |= 0x2;
+    }
+    if key_down(0x12) {
+        m |= 0x1;
+    }
+    if key_down(0x10) {
+        m |= 0x4;
+    }
+    if key_down(0x5B) || key_down(0x5C) {
+        m |= 0x8;
+    }
+    m
 }
 
 fn shell_open(file: &str, args: Option<&str>) {
@@ -183,14 +320,342 @@ fn ask(title: &str, text: &str) -> bool {
     }) == nwg::MessageChoice::Yes
 }
 
+fn level_from_x(x: f32) -> u32 {
+    let t = ((x - SLIDER.x - THUMB_R) / (SLIDER.w - 2.0 * THUMB_R)).clamp(0.0, 1.0);
+    let v = MIN_LEVEL as f32 + t * (MAX_LEVEL - MIN_LEVEL) as f32;
+    ((v / 10.0).round() * 10.0) as u32
+}
+
+fn flags_of(s: &Settings) -> u32 {
+    if s.small_speakers {
+        flags::SMALL_SPEAKERS
+    } else {
+        0
+    }
+}
+
+// ------------------------------------------------------------------ компоненти shadcn/ui
+
+#[derive(Clone, Copy, PartialEq)]
+enum Btn {
+    Primary,
+    Outline,
+    Ghost,
+}
+
+fn switch(c: &Canvas, r: Rect, on: bool, hover: bool) {
+    let t = c.t;
+    let mut track = if on { t.primary } else { t.input };
+    if hover {
+        track = track.mix(t.foreground, if on { -0.0 } else { 0.08 }).mix(t.background, if on { 0.1 } else { 0.0 });
+    }
+    c.fill(r, r.h / 2.0, track);
+    let cx = if on { r.right() - r.h / 2.0 } else { r.x + r.h / 2.0 };
+    c.circle(cx, r.cy(), r.h / 2.0 - 2.0, t.background);
+}
+
+fn button(c: &Canvas, r: Rect, label: &str, kind: Btn, hover: bool, glyph: Option<&str>) {
+    let t = c.t;
+    let fg = match kind {
+        Btn::Primary => {
+            c.fill(r, 6.0, if hover { t.primary.mix(t.background, 0.12) } else { t.primary });
+            t.primary_fg
+        }
+        Btn::Outline => {
+            c.fill(r, 6.0, if hover { t.accent } else { t.background });
+            c.stroke(r, 6.0, t.input, 1.0);
+            t.foreground
+        }
+        Btn::Ghost => {
+            if hover {
+                c.fill(r, 6.0, t.accent);
+            }
+            t.foreground
+        }
+    };
+    let tw = if label.is_empty() { 0.0 } else { c.measure(label, Font::Text, 13.0, Weight::Medium) };
+    let iw = if glyph.is_some() { 14.0 } else { 0.0 };
+    let gap = if glyph.is_some() && !label.is_empty() { 8.0 } else { 0.0 };
+    let x0 = r.x + (r.w - tw - iw - gap) / 2.0;
+    if let Some(g) = glyph {
+        c.text(g, Rect::new(x0, r.y, iw, r.h), Font::Icon, 13.0, Weight::Normal, fg, Align::Center);
+    }
+    if !label.is_empty() {
+        c.text(label, Rect::new(x0 + iw + gap, r.y, tw + 2.0, r.h), Font::Text, 13.0, Weight::Medium, fg, Align::Left);
+    }
+}
+
+fn slider(c: &Canvas, r: Rect, t01: f32, active: bool) {
+    let t = c.t;
+    let track = Rect::new(r.x, r.cy() - 3.0, r.w, 6.0);
+    c.fill(track, 3.0, t.muted);
+    let cx = r.x + THUMB_R + (r.w - 2.0 * THUMB_R) * t01.clamp(0.0, 1.0);
+    c.fill(Rect::new(r.x, track.y, cx - r.x, 6.0), 3.0, t.primary);
+    if active {
+        c.circle(cx, r.cy(), THUMB_R + 4.0, t.ring.alpha(0.25));
+    }
+    c.circle(cx, r.cy(), THUMB_R, t.background);
+    c.ring(cx, r.cy(), THUMB_R - 1.0, t.primary, 2.0);
+}
+
+fn progress(c: &Canvas, r: Rect, t01: f32, color: Color) {
+    c.fill(r, r.h / 2.0, c.t.muted);
+    let w = r.w * t01.clamp(0.0, 1.0);
+    if w > 0.5 {
+        c.fill(Rect::new(r.x, r.y, w.max(r.h), r.h), r.h / 2.0, color);
+    }
+}
+
+/// Перелік вкладок (shadcn Tabs). Повертає області кнопок.
+fn tabs(c: &Canvas, r: Rect, labels: &[&str], active: usize, hover: Option<usize>) -> Vec<Rect> {
+    let t = c.t;
+    c.fill(r, 8.0, t.muted);
+    let inner = r.inset(4.0);
+    let w = inner.w / labels.len() as f32;
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let b = Rect::new(inner.x + w * i as f32, inner.y, w, inner.h);
+            let fg = if i == active {
+                c.fill(b, 6.0, t.background);
+                if !t.dark {
+                    c.stroke(b, 6.0, t.border, 1.0);
+                }
+                t.foreground
+            } else if hover == Some(i) {
+                t.foreground
+            } else {
+                t.muted_fg
+            };
+            c.text(l, b, Font::Text, 13.0, Weight::Medium, fg, Align::Center);
+            b
+        })
+        .collect()
+}
+
+fn status_dot(c: &Canvas, x: f32, cy: f32, tone: Tone) {
+    let col = match tone {
+        Tone::Ok => c.t.success,
+        Tone::Idle => c.t.muted_fg,
+        Tone::Warn => c.t.warning,
+    };
+    if tone == Tone::Ok {
+        c.circle(x, cy, 6.0, col.alpha(0.2));
+    }
+    c.circle(x, cy, 3.5, col);
+}
+
+// ------------------------------------------------------------------ малювання вікон
+
+fn paint_popup(c: &Canvas, st: &State, regions: &mut Vec<(Rect, Hit)>) {
+    let t = c.t;
+    let s = &st.s;
+    let hov = st.pv.hover;
+    let w = POPUP_W;
+    let inner = w - 2.0 * PAD;
+
+    // заголовок + статус + перемикач
+    c.text(APP, Rect::new(PAD, 14.0, 220.0, 22.0), Font::Text, 15.0, Weight::Semibold, t.foreground, Align::Left);
+    status_dot(c, PAD + 4.0, 47.0, st.tone);
+    c.text(&short(&st.status, 38), Rect::new(PAD + 14.0, 38.0, inner - 60.0, 18.0), Font::Text, 12.0, Weight::Normal, t.muted_fg, Align::Left);
+    let sw = Rect::new(w - PAD - 36.0, 22.0, 36.0, 20.0);
+    switch(c, sw, s.enabled, hov == Some(Hit::Enabled));
+    regions.push((sw.inset(-4.0), Hit::Enabled));
+
+    // рівень
+    let p = s.boost_percent;
+    let (value, vcol) = if s.enabled { (format!("{p}%"), t.foreground) } else { ("Вимкнено".into(), t.muted_fg) };
+    c.text(&value, Rect::new(PAD - 2.0, 62.0, 220.0, 50.0), Font::Display, 40.0, Weight::Semibold, vcol, Align::Left);
+    let db = 20.0 * (p as f32 / 100.0).log10();
+    c.text(&format!("+{db:.1} dB"), Rect::new(w - PAD - 120.0, 82.0, 120.0, 22.0), Font::Text, 13.0, Weight::Medium, t.muted_fg, Align::Right);
+
+    let t01 = (p - MIN_LEVEL) as f32 / (MAX_LEVEL - MIN_LEVEL) as f32;
+    slider(c, SLIDER, t01, st.dragging || hov == Some(Hit::Slider));
+    regions.push((SLIDER.inset(-6.0), Hit::Slider));
+    c.text("100%", Rect::new(PAD, 144.0, 60.0, 16.0), Font::Text, 11.0, Weight::Normal, t.muted_fg, Align::Left);
+    c.text("1000%", Rect::new(w - PAD - 60.0, 144.0, 60.0, 16.0), Font::Text, 11.0, Weight::Normal, t.muted_fg, Align::Right);
+
+    // пресети (shadcn ToggleGroup, outline)
+    let n = POPUP_PRESETS.len() as f32;
+    let gap = 6.0;
+    let bw = (inner - gap * (n - 1.0)) / n;
+    for (i, lvl) in POPUP_PRESETS.iter().enumerate() {
+        let r = Rect::new(PAD + i as f32 * (bw + gap), 168.0, bw, 30.0);
+        let active = *lvl == p;
+        let hover = hov == Some(Hit::Preset(i));
+        if active {
+            c.fill(r, 6.0, t.accent);
+        } else if hover {
+            c.fill(r, 6.0, t.accent.alpha(0.6));
+        }
+        c.stroke(r, 6.0, if active { t.ring.alpha(0.5) } else { t.input }, 1.0);
+        let fg = if active || hover { t.foreground } else { t.muted_fg };
+        c.text(&format!("{lvl}%"), r, Font::Text, 12.0, Weight::Medium, fg, Align::Center);
+        regions.push((r, Hit::Preset(i)));
+    }
+
+    // режим
+    c.text("Режим", Rect::new(PAD, 212.0, 120.0, 16.0), Font::Text, 12.0, Weight::Medium, t.muted_fg, Align::Left);
+    let labels: Vec<&str> = BoostMode::ALL.iter().map(|m| m.label()).collect();
+    let active = BoostMode::ALL.iter().position(|m| *m == s.mode).unwrap_or(0);
+    let hover = match hov {
+        Some(Hit::Mode(i)) => Some(i),
+        _ => None,
+    };
+    for (i, r) in tabs(c, Rect::new(PAD, 232.0, inner, 36.0), &labels, active, hover).into_iter().enumerate() {
+        regions.push((r, Hit::Mode(i)));
+    }
+    let desc_col = if s.mode == BoostMode::Raw { t.warning } else { t.muted_fg };
+    c.text(s.mode.description(), Rect::new(PAD, 272.0, inner, 18.0), Font::Text, 12.0, Weight::Normal, desc_col, Align::Left);
+
+    // малі динаміки
+    let row = Rect::new(PAD - 6.0, 298.0, inner + 12.0, 46.0);
+    if hov == Some(Hit::SmallSpeakers) {
+        c.fill(row, 6.0, t.accent.alpha(0.5));
+    }
+    c.text("Малі динаміки", Rect::new(PAD, 302.0, 220.0, 18.0), Font::Text, 13.0, Weight::Medium, t.foreground, Align::Left);
+    c.text("Зріз басу < 120 Гц: гучніше на ноутбуці", Rect::new(PAD, 320.0, 240.0, 16.0), Font::Text, 12.0, Weight::Normal, t.muted_fg, Align::Left);
+    switch(c, Rect::new(w - PAD - 36.0, 311.0, 36.0, 20.0), s.small_speakers, hov == Some(Hit::SmallSpeakers));
+    regions.push((row, Hit::SmallSpeakers));
+
+    // індикатор виходу
+    let (pk, gr) = st.meter;
+    c.text("Вихід", Rect::new(PAD, 352.0, 120.0, 16.0), Font::Text, 12.0, Weight::Medium, t.muted_fg, Align::Left);
+    let (gr_text, gr_col) = if gr > 0.1 { (format!("Лімітер −{gr:.1} dB"), t.foreground) } else { ("Лімітер не працює".into(), t.muted_fg) };
+    c.text(&gr_text, Rect::new(w - PAD - 180.0, 352.0, 180.0, 16.0), Font::Text, 12.0, Weight::Normal, gr_col, Align::Right);
+    let db = if pk > 1e-5 { 20.0 * pk.log10() } else { -60.0 };
+    let mcol = if gr > 6.0 { t.warning } else { t.primary };
+    progress(c, Rect::new(PAD, 374.0, inner, 6.0), (db + 60.0) / 60.0, mcol);
+
+    // підвал
+    c.hline(0.0, w, 394.0, t.border);
+    let b1 = Rect::new(PAD - 6.0, 402.0, 150.0, 32.0);
+    button(c, b1, "Налаштування", Btn::Ghost, hov == Some(Hit::Settings), Some(icon::SETTINGS));
+    regions.push((b1, Hit::Settings));
+    let b2 = Rect::new(w - PAD + 6.0 - 140.0, 402.0, 140.0, 32.0);
+    button(c, b2, "Звук Windows", Btn::Ghost, hov == Some(Hit::Sound), Some(icon::VOLUME));
+    regions.push((b2, Hit::Sound));
+
+    if !st.pv.rounded {
+        c.stroke(Rect::new(0.0, 0.0, POPUP_W, POPUP_H), 0.0, t.border, 1.0);
+    }
+}
+
+fn paint_settings(c: &Canvas, st: &State, regions: &mut Vec<(Rect, Hit)>) {
+    let t = c.t;
+    let d = &st.draft;
+    let hov = st.sv.hover;
+    let w = SW_W;
+    let x = 24.0;
+    let inner = w - 2.0 * x;
+
+    c.text("Налаштування", Rect::new(x, 20.0, inner, 28.0), Font::Text, 18.0, Weight::Semibold, t.foreground, Align::Left);
+    c.text("Поведінка програми та гарячі клавіші.", Rect::new(x, 48.0, inner, 20.0), Font::Text, 13.0, Weight::Normal, t.muted_fg, Align::Left);
+    c.hline(x, w - x, 84.0, t.border);
+
+    // перемикачі
+    let rows = [
+        (Hit::Autostart, "Запускати разом з Windows", "Програма стартує у треї при вході в систему", d.s.start_with_windows),
+        (Hit::Osd, "Показувати рівень на екрані", "Підказка при зміні рівня гарячими клавішами", d.s.show_osd),
+    ];
+    for (i, (hit, label, desc, on)) in rows.iter().enumerate() {
+        let y = 84.0 + i as f32 * 64.0;
+        let row = Rect::new(x - 8.0, y + 4.0, inner + 16.0, 56.0);
+        if hov == Some(*hit) {
+            c.fill(row, 6.0, t.accent.alpha(0.5));
+        }
+        c.text(label, Rect::new(x, y + 12.0, inner - 60.0, 20.0), Font::Text, 14.0, Weight::Medium, t.foreground, Align::Left);
+        c.text(desc, Rect::new(x, y + 34.0, inner - 60.0, 18.0), Font::Text, 12.0, Weight::Normal, t.muted_fg, Align::Left);
+        switch(c, Rect::new(w - x - 36.0, y + 22.0, 36.0, 20.0), *on, hov == Some(*hit));
+        regions.push((row, *hit));
+        c.hline(x, w - x, y + 64.0, t.border);
+    }
+
+    // крок
+    let y = 84.0 + 2.0 * 64.0;
+    c.text("Крок гарячих клавіш", Rect::new(x, y + 12.0, inner - 130.0, 20.0), Font::Text, 14.0, Weight::Medium, t.foreground, Align::Left);
+    c.text("Зміна рівня за одне натискання", Rect::new(x, y + 34.0, inner - 130.0, 18.0), Font::Text, 12.0, Weight::Normal, t.muted_fg, Align::Left);
+    let minus = Rect::new(w - x - 120.0, y + 16.0, 32.0, 32.0);
+    let plus = Rect::new(w - x - 32.0, y + 16.0, 32.0, 32.0);
+    button(c, minus, "", Btn::Outline, hov == Some(Hit::StepDown), Some(icon::REMOVE));
+    button(c, plus, "", Btn::Outline, hov == Some(Hit::StepUp), Some(icon::ADD));
+    c.text(&format!("{}%", d.s.step), Rect::new(minus.right(), y + 16.0, 56.0, 32.0), Font::Text, 14.0, Weight::Medium, t.foreground, Align::Center);
+    regions.push((minus, Hit::StepDown));
+    regions.push((plus, Hit::StepUp));
+    c.hline(x, w - x, y + 64.0, t.border);
+
+    // гарячі клавіші
+    let y = 84.0 + 3.0 * 64.0;
+    c.text("Гарячі клавіші", Rect::new(x, y + 12.0, inner, 20.0), Font::Text, 14.0, Weight::Semibold, t.foreground, Align::Left);
+    c.text("Клацніть поле й натисніть комбінацію. Backspace — вимкнути.", Rect::new(x, y + 34.0, inner, 18.0), Font::Text, 12.0, Weight::Normal, t.muted_fg, Align::Left);
+    let names = ["Гучніше", "Тихіше", "Увімкнути / вимкнути"];
+    let values = [&d.s.hotkey_up, &d.s.hotkey_down, &d.s.hotkey_toggle];
+    for i in 0..3 {
+        let y = 336.0 + i as f32 * 48.0;
+        c.text(names[i], Rect::new(x, y, 200.0, 36.0), Font::Text, 14.0, Weight::Normal, t.foreground, Align::Left);
+        let f = Rect::new(w - x - 210.0, y, 210.0, 36.0);
+        let capturing = d.capture == Some(i);
+        if capturing {
+            c.fill(f, 6.0, t.background);
+            c.stroke(f.inset(-3.0), 9.0, t.ring.alpha(0.3), 2.0);
+            c.stroke(f, 6.0, t.ring, 1.0);
+            let txt = if d.capture_mods != 0 { hotkeys::mods_prefix(d.capture_mods) + "…" } else { "Натисніть комбінацію…".into() };
+            c.text(&txt, Rect::new(f.x + 12.0, f.y, f.w - 24.0, f.h), Font::Text, 13.0, Weight::Medium, t.muted_fg, Align::Left);
+        } else {
+            let hover = matches!(hov, Some(Hit::Hotkey(j)) | Some(Hit::HotkeyClear(j)) if j == i);
+            c.fill(f, 6.0, if hover { t.accent.alpha(0.5) } else { t.background });
+            c.stroke(f, 6.0, t.input, 1.0);
+            let empty = values[i].trim().is_empty();
+            let (txt, col) = if empty { ("Не задано".to_string(), t.muted_fg) } else { (values[i].clone(), t.foreground) };
+            c.text(&txt, Rect::new(f.x + 12.0, f.y, f.w - 44.0, f.h), Font::Text, 13.0, Weight::Medium, col, Align::Left);
+            regions.push((f, Hit::Hotkey(i)));
+            if !empty {
+                let cb = Rect::new(f.right() - 32.0, f.y + 4.0, 28.0, 28.0);
+                if hov == Some(Hit::HotkeyClear(i)) {
+                    c.fill(cb, 5.0, t.accent);
+                }
+                c.text(icon::CLOSE, cb, Font::Icon, 10.0, Weight::Normal, t.muted_fg, Align::Center);
+                regions.push((cb, Hit::HotkeyClear(i)));
+            }
+        }
+        if capturing {
+            regions.push((f, Hit::Hotkey(i)));
+        }
+    }
+
+    if let Some(e) = &d.error {
+        c.text(e, Rect::new(x, 480.0, inner, 18.0), Font::Text, 12.0, Weight::Medium, t.destructive, Align::Left);
+    }
+
+    let save = Rect::new(w - x - 110.0, 512.0, 110.0, 36.0);
+    let cancel = Rect::new(save.x - 8.0 - 110.0, 512.0, 110.0, 36.0);
+    button(c, cancel, "Скасувати", Btn::Outline, hov == Some(Hit::Cancel), None);
+    button(c, save, "Зберегти", Btn::Primary, hov == Some(Hit::Save), None);
+    regions.push((cancel, Hit::Cancel));
+    regions.push((save, Hit::Save));
+}
+
+fn paint_osd(c: &Canvas, st: &State) {
+    let t = c.t;
+    let s = &st.s;
+    c.text(APP, Rect::new(16.0, 10.0, 140.0, 16.0), Font::Text, 11.0, Weight::Medium, t.muted_fg, Align::Left);
+    c.text(s.mode.label(), Rect::new(OSD_W - 16.0 - 100.0, 10.0, 100.0, 16.0), Font::Text, 11.0, Weight::Normal, t.muted_fg, Align::Right);
+    let col = if s.enabled { t.foreground } else { t.muted_fg };
+    c.text(&st.osd_text, Rect::new(14.0, 26.0, OSD_W - 28.0, 34.0), Font::Display, 26.0, Weight::Semibold, col, Align::Left);
+    let t01 = if s.enabled { (s.boost_percent - MIN_LEVEL) as f32 / (MAX_LEVEL - MIN_LEVEL) as f32 } else { 0.0 };
+    progress(c, Rect::new(16.0, 64.0, OSD_W - 32.0, 4.0), t01, t.primary);
+    if !st.ov.rounded {
+        c.stroke(Rect::new(0.0, 0.0, OSD_W, OSD_H), 0.0, t.border, 1.0);
+    }
+}
+
+// ------------------------------------------------------------------ застосунок
+
 impl App {
-    pub fn build() -> Result<Rc<App>, nwg::NwgError> {
+    pub fn build(preview: bool, offscreen: bool) -> Result<Rc<App>, nwg::NwgError> {
         let mut app = App::default();
         let s = Settings::load();
-
-        app.font_big = font("Segoe UI Semibold", 40, 600);
-        app.font_title = font("Segoe UI Semibold", 18, 600);
-        app.font_small = font("Segoe UI", 14, 400);
 
         nwg::Window::builder()
             .flags(nwg::WindowFlags::WINDOW)
@@ -198,7 +663,7 @@ impl App {
             .size((10, 10))
             .build(&mut app.host)?;
 
-        let first_icon = icon::make(s.boost_percent, s.enabled);
+        let first_icon = crate::icon::make(s.boost_percent, s.enabled);
         let mut ic = nwg::Icon::default();
         ic.handle = first_icon.0 as _;
         nwg::TrayNotification::builder()
@@ -214,25 +679,82 @@ impl App {
             .build(&mut app.timer)?;
 
         app.build_menu()?;
-        app.build_popup()?;
-        app.build_osd()?;
-        app.build_settings()?;
 
+        nwg::Window::builder()
+            .flags(nwg::WindowFlags::POPUP)
+            .ex_flags((WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0)
+            .size((POPUP_W as i32, POPUP_H as i32))
+            .title(APP)
+            .build(&mut app.popup)?;
+        nwg::Window::builder()
+            .flags(nwg::WindowFlags::POPUP)
+            .ex_flags((WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED).0)
+            .size((OSD_W as i32, OSD_H as i32))
+            .title("OSD")
+            .build(&mut app.osd)?;
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd(&app.osd.handle), COLORREF(0), 242, LWA_ALPHA);
+        }
+        nwg::Window::builder()
+            .flags(nwg::WindowFlags::WINDOW)
+            .title("Sound Booster — налаштування")
+            .size((SW_W as i32, SW_H as i32))
+            .build(&mut app.sw)?;
+
+        // іконка вікна налаштувань (живе до кінця процесу)
+        let sw_icon = crate::icon::make(300, true);
+        unsafe {
+            for kind in [0usize, 1] {
+                SendMessageW(hwnd(&app.sw.handle), WM_SETICON, windows::Win32::Foundation::WPARAM(kind), windows::Win32::Foundation::LPARAM(sw_icon.0 as isize));
+            }
+        }
+
+        let theme = Theme::system();
         *app.st.borrow_mut() = Some(State {
+            draft: Draft { s: s.clone(), capture: None, capture_mods: 0, error: None },
             s,
             shared: None,
             icon: first_icon,
             status: String::new(),
+            tone: Tone::Idle,
+            theme,
             popup_hidden_at: Instant::now() - Duration::from_secs(1),
             osd_until: None,
+            osd_text: String::new(),
             save_at: None,
             next_status: Instant::now(),
             last_heartbeat: 0,
+            meter: (0.0, 0.0),
+            dragging: false,
             exiting: false,
+            pv: View::default(),
+            sv: View::default(),
+            ov: View::default(),
         });
+        app.apply_theme();
 
+        app.preview.set(preview || offscreen);
+        app.offscreen.set(offscreen);
+        let preview = preview || offscreen;
         let app = Rc::new(app);
         app.bind_events()?;
+
+        if preview {
+            // без спільної пам'яті, гарячих клавіш, автозапуску й запису налаштувань
+            settings::READ_ONLY.store(true, Relaxed);
+            app.with(|st| {
+                st.status = "Ефект активний · 1 пристр.".into();
+                st.tone = Tone::Ok;
+                st.meter = (0.71, 3.4);
+                st.osd_text = format!("{}%", st.s.boost_percent);
+            });
+            app.update_ui();
+            app.toggle_popup();
+            app.open_settings();
+            app.show_osd(&app.with(|st| st.osd_text.clone()));
+            app.with(|st| st.osd_until = None);
+            return Ok(app);
+        }
 
         if !app.ensure_installed() {
             app.quit.set(true);
@@ -246,6 +768,15 @@ impl App {
         app.refresh_status();
         app.update_ui();
         Ok(app)
+    }
+
+    /// X-координата вікна з урахуванням режиму `--preview-offscreen`.
+    fn off(&self, x: i32) -> i32 {
+        if self.offscreen.get() {
+            x - 30_000
+        } else {
+            x
+        }
     }
 
     pub fn should_quit(&self) -> bool {
@@ -311,6 +842,7 @@ impl App {
             nwg::MenuItem::builder().text(m.label()).parent(&self.mi_modes_menu).build(&mut item)?;
             self.mi_modes.push(item);
         }
+        nwg::MenuItem::builder().text("Малі динаміки (зріз басу)").parent(&self.menu).build(&mut self.mi_small)?;
         self.separator()?;
         nwg::MenuItem::builder().text("Налаштування…").parent(&self.menu).build(&mut self.mi_settings)?;
         nwg::MenuItem::builder().text("Звук Windows…").parent(&self.menu).build(&mut self.mi_sound)?;
@@ -328,209 +860,22 @@ impl App {
         Ok(())
     }
 
-    fn popup_label(&mut self, text: &str, pos: (i32, i32), size: (i32, i32), center: bool) -> Result<(), nwg::NwgError> {
-        let mut l = nwg::Label::default();
-        nwg::Label::builder()
-            .text(text)
-            .position(pos)
-            .size(size)
-            .h_align(if center { nwg::HTextAlign::Center } else { nwg::HTextAlign::Left })
-            .parent(&self.popup)
-            .build(&mut l)?;
-        self.p_labels.push(l);
-        Ok(())
-    }
-
-    fn build_popup(&mut self) -> Result<(), nwg::NwgError> {
-        const W: i32 = 200;
-        nwg::Window::builder()
-            .flags(nwg::WindowFlags::POPUP)
-            .ex_flags((WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_DLGMODALFRAME).0)
-            .size((W, 370))
-            .title(APP)
-            .build(&mut self.popup)?;
-
-        self.popup_label(APP, (0, 8), (W, 24), true)?;
-        self.popup_label("1000%", (8, 92), (46, 18), false)?;
-        self.popup_label("550%", (14, 167), (40, 18), false)?;
-        self.popup_label("100%", (14, 242), (40, 18), false)?;
-        self.p_labels[0].set_font(Some(&self.font_title));
-
-        nwg::Label::builder()
-            .text("200%")
-            .position((0, 34))
-            .size((W, 50))
-            .font(Some(&self.font_big))
-            .h_align(nwg::HTextAlign::Center)
-            .parent(&self.popup)
-            .build(&mut self.p_value)?;
-
-        nwg::TrackBar::builder()
-            .flags(
-                nwg::TrackBarFlags::VISIBLE
-                    | nwg::TrackBarFlags::VERTICAL
-                    | nwg::TrackBarFlags::AUTO_TICK
-                    | nwg::TrackBarFlags::TICK_RIGHT,
-            )
-            .range(Some(MIN_LEVEL as usize..MAX_LEVEL as usize))
-            .position((56, 86))
-            .size((44, 175))
-            .parent(&self.popup)
-            .build(&mut self.p_slider)?;
-        unsafe {
-            let h = hwnd(&self.p_slider.handle);
-            const TBM_SETRANGEMIN: u32 = 0x0400 + 7;
-            const TBM_SETRANGEMAX: u32 = 0x0400 + 8;
-            const TBM_SETTICFREQ: u32 = 0x0400 + 20;
-            const TBM_SETPAGESIZE: u32 = 0x0400 + 21;
-            const TBM_SETLINESIZE: u32 = 0x0400 + 23;
-            SendMessageW(h, TBM_SETRANGEMIN, WPARAM(0), LPARAM(MIN_LEVEL as isize));
-            SendMessageW(h, TBM_SETRANGEMAX, WPARAM(1), LPARAM(MAX_LEVEL as isize));
-            SendMessageW(h, TBM_SETTICFREQ, WPARAM(100), LPARAM(0));
-            SendMessageW(h, TBM_SETPAGESIZE, WPARAM(0), LPARAM(100));
-            SendMessageW(h, TBM_SETLINESIZE, WPARAM(0), LPARAM(5));
-        }
-
-        nwg::ProgressBar::builder()
-            .flags(nwg::ProgressBarFlags::VISIBLE | nwg::ProgressBarFlags::VERTICAL)
-            .range(0..600)
-            .position((130, 94))
-            .size((22, 160))
-            .parent(&self.popup)
-            .build(&mut self.p_meter)?;
-
-        nwg::Label::builder()
-            .text("Лімітер: —")
-            .position((0, 266))
-            .size((W, 18))
-            .font(Some(&self.font_small))
-            .h_align(nwg::HTextAlign::Center)
-            .parent(&self.popup)
-            .build(&mut self.p_gr)?;
-
-        nwg::CheckBox::builder()
-            .text("Увімкнено")
-            .position((16, 288))
-            .size((W - 32, 22))
-            .parent(&self.popup)
-            .build(&mut self.p_enabled)?;
-
-        nwg::Label::builder()
-            .text("")
-            .position((8, 312))
-            .size((W - 16, 18))
-            .font(Some(&self.font_small))
-            .h_align(nwg::HTextAlign::Center)
-            .parent(&self.popup)
-            .build(&mut self.p_status)?;
-
-        nwg::Button::builder()
-            .text("Налаштування…")
-            .position((16, 334))
-            .size((W - 32, 28))
-            .parent(&self.popup)
-            .build(&mut self.p_settings)?;
-        Ok(())
-    }
-
-    fn build_osd(&mut self) -> Result<(), nwg::NwgError> {
-        nwg::Window::builder()
-            .flags(nwg::WindowFlags::POPUP)
-            .ex_flags((WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED).0)
-            .size((280, 70))
-            .title("OSD")
-            .build(&mut self.osd)?;
-        unsafe {
-            let _ = SetLayeredWindowAttributes(hwnd(&self.osd.handle), COLORREF(0), 225, LWA_ALPHA);
-        }
-        nwg::Label::builder()
-            .text("")
-            .position((0, 10))
-            .size((280, 50))
-            .font(Some(&self.font_big))
-            .h_align(nwg::HTextAlign::Center)
-            .parent(&self.osd)
-            .build(&mut self.osd_label)?;
-        Ok(())
-    }
-
-    fn build_settings(&mut self) -> Result<(), nwg::NwgError> {
-        nwg::Window::builder()
-            .flags(nwg::WindowFlags::WINDOW)
-            .title("Sound Booster — налаштування")
-            .size((480, 340))
-            .center(true)
-            .build(&mut self.sw)?;
-
-        let rows = ["Режим:", "Крок гарячих клавіш, %:", "Гучніше:", "Тихіше:", "Увімк./вимк.:"];
-        let y = |i: usize| 16 + i as i32 * 36;
-        for (i, text) in rows.iter().enumerate() {
-            let mut l = nwg::Label::default();
-            nwg::Label::builder().text(text).position((16, y(i) + 3)).size((180, 22)).parent(&self.sw).build(&mut l)?;
-            self.sw_labels.push(l);
-        }
-        let cx = 200;
-        nwg::ComboBox::builder()
-            .position((cx, y(0)))
-            .size((260, 26))
-            .collection(BoostMode::ALL.iter().map(|m| m.label().to_string()).collect())
-            .parent(&self.sw)
-            .build(&mut self.sw_mode)?;
-        nwg::TextInput::builder().position((cx, y(1))).size((80, 24)).parent(&self.sw).build(&mut self.sw_step)?;
-        nwg::TextInput::builder().position((cx, y(2))).size((180, 24)).parent(&self.sw).build(&mut self.sw_hk_up)?;
-        nwg::TextInput::builder().position((cx, y(3))).size((180, 24)).parent(&self.sw).build(&mut self.sw_hk_down)?;
-        nwg::TextInput::builder().position((cx, y(4))).size((180, 24)).parent(&self.sw).build(&mut self.sw_hk_toggle)?;
-
-        nwg::CheckBox::builder()
-            .text("Запускати разом з Windows")
-            .position((16, y(5)))
-            .size((440, 22))
-            .parent(&self.sw)
-            .build(&mut self.sw_autostart)?;
-        nwg::CheckBox::builder()
-            .text("Показувати рівень на екрані (OSD) при гарячих клавішах")
-            .position((16, y(5) + 26))
-            .size((440, 22))
-            .parent(&self.sw)
-            .build(&mut self.sw_osd)?;
-
-        let mut hint = nwg::Label::default();
-        nwg::Label::builder()
-            .text("Клавіші: Ctrl+Alt+Up, Shift+Win+F9, Ctrl+Add …  (порожньо = вимкнено)")
-            .position((16, y(5) + 56))
-            .size((440, 20))
-            .font(Some(&self.font_small))
-            .parent(&self.sw)
-            .build(&mut hint)?;
-        self.sw_labels.push(hint);
-
-        nwg::Button::builder().text("OK").position((250, 290)).size((100, 30)).parent(&self.sw).build(&mut self.sw_ok)?;
-        nwg::Button::builder()
-            .text("Скасувати")
-            .position((360, 290))
-            .size((100, 30))
-            .parent(&self.sw)
-            .build(&mut self.sw_cancel)?;
-        Ok(())
-    }
-
     fn bind_events(self: &Rc<Self>) -> Result<(), nwg::NwgError> {
-        for h in [&self.host.handle, &self.popup.handle, &self.sw.handle] {
-            let weak: Weak<App> = Rc::downgrade(self);
-            let handler = nwg::full_bind_event_handler(h, move |evt, data, handle| {
-                if let Some(app) = weak.upgrade() {
-                    app.on_event(evt, &data, handle);
-                }
-            });
-            self.handlers.borrow_mut().push(handler);
-        }
+        let weak: Weak<App> = Rc::downgrade(self);
+        let handler = nwg::full_bind_event_handler(&self.host.handle, move |evt, _data, handle| {
+            if let Some(app) = weak.upgrade() {
+                app.on_event(evt, handle);
+            }
+        });
+        self.handlers.borrow_mut().push(handler);
 
         let weak = Rc::downgrade(self);
         let raw = nwg::bind_raw_event_handler(&self.host.handle, 0x10000, move |_h, msg, wparam, _l| {
             if let Some(app) = weak.upgrade() {
                 match msg {
                     hotkeys::WM_HOTKEY => app.on_hotkey(wparam as i32),
-                    0x0016 /* WM_ENDSESSION */ if wparam != 0 => app.shutdown(),
+                    WM_ENDSESSION_ if wparam != 0 => app.shutdown(),
+                    WM_SETTINGCHANGE_ => app.apply_theme(),
                     _ => {}
                 }
             }
@@ -538,22 +883,13 @@ impl App {
         })?;
         self.raw.borrow_mut().push(raw);
 
-        // спливаюче вікно ховається, щойно втрачає фокус
-        let weak = Rc::downgrade(self);
-        let raw = nwg::bind_raw_event_handler(&self.popup.handle, 0x10001, move |_h, msg, wparam, _l| {
-            if msg == 0x0006 /* WM_ACTIVATE */ && (wparam & 0xFFFF) == 0 {
-                if let Some(app) = weak.upgrade() {
-                    app.popup.set_visible(false);
-                    if let Ok(mut st) = app.st.try_borrow_mut() {
-                        if let Some(st) = st.as_mut() {
-                            st.popup_hidden_at = Instant::now();
-                        }
-                    }
-                }
-            }
-            None
-        })?;
-        self.raw.borrow_mut().push(raw);
+        for (handle, id, win) in [(&self.popup.handle, 0x10001, Win::Popup), (&self.sw.handle, 0x10002, Win::Settings), (&self.osd.handle, 0x10003, Win::Osd)] {
+            let weak = Rc::downgrade(self);
+            let raw = nwg::bind_raw_event_handler(handle, id, move |_h, msg, wparam, lparam| {
+                weak.upgrade().and_then(|app| app.window_msg(win, msg, wparam, lparam))
+            })?;
+            self.raw.borrow_mut().push(raw);
+        }
         Ok(())
     }
 
@@ -563,24 +899,43 @@ impl App {
         f(self.st.borrow_mut().as_mut().expect("state"))
     }
 
+    /// Тема Windows змінилась (або перший запуск): кольори вікон і рамок DWM.
+    fn apply_theme(&self) {
+        let theme = Theme::system();
+        let p = gfx::style_window(hwnd(&self.popup.handle), &theme, false);
+        let o = gfx::style_window(hwnd(&self.osd.handle), &theme, false);
+        gfx::style_window(hwnd(&self.sw.handle), &theme, true);
+        self.with(|st| {
+            st.theme = theme;
+            st.pv.rounded = p;
+            st.ov.rounded = o;
+        });
+        for h in [&self.popup.handle, &self.sw.handle, &self.osd.handle] {
+            invalidate(hwnd(h));
+        }
+    }
+
     /// Передає рівень/режим у спільну пам'ять, звідки їх читає APO.
     fn push_params(&self) {
         self.with(|st| {
             if let Some(sh) = &st.shared {
-                let fl = if st.s.small_speakers { booster_core::dsp::flags::SMALL_SPEAKERS } else { 0 };
-                sh.params().apply(st.s.boost_percent, st.s.enabled && !st.exiting, st.s.mode, fl);
+                sh.params().apply(st.s.boost_percent, st.s.enabled && !st.exiting, st.s.mode, flags_of(&st.s));
             }
         });
     }
 
     fn set_level(&self, percent: u32, osd: bool) {
         let p = percent.clamp(MIN_LEVEL, MAX_LEVEL);
-        self.with(|st| {
+        let changed = self.with(|st| {
+            let c = st.s.boost_percent != p;
             st.s.boost_percent = p;
             st.save_at = Some(Instant::now() + Duration::from_secs(1));
+            c
         });
-        self.push_params();
-        self.update_ui();
+        if changed {
+            self.push_params();
+            self.update_ui();
+        }
         if osd {
             self.show_osd(&format!("{p}%"));
         }
@@ -595,7 +950,7 @@ impl App {
         self.push_params();
         self.update_ui();
         if osd {
-            self.show_osd(&if on { format!("{p}%") } else { "Вимк.".into() });
+            self.show_osd(&if on { format!("{p}%") } else { "Вимкнено".into() });
         }
     }
 
@@ -608,8 +963,21 @@ impl App {
         self.update_ui();
     }
 
+    fn toggle_small_speakers(&self) {
+        self.with(|st| {
+            st.s.small_speakers = !st.s.small_speakers;
+            st.draft.s.small_speakers = st.s.small_speakers;
+            st.s.save();
+        });
+        self.push_params();
+        self.update_ui();
+    }
+
     /// Підключення до спільної пам'яті + текст стану ефекту.
     fn refresh_status(&self) {
+        if self.preview.get() {
+            return;
+        }
         let need_connect = self.with(|st| st.shared.is_none());
         if need_connect {
             if let Ok(sh) = SharedParams::open() {
@@ -618,10 +986,10 @@ impl App {
             }
         }
         let safe = install::safe_mode();
-        let status = self.with(|st| match &st.shared {
-            _ if safe => "Ефект вимкнено після збою звуку (захист)".to_string(),
-            None if !install::is_installed() => "Аудіоефект не встановлено".to_string(),
-            None => "Служба Sound Booster не запущена".to_string(),
+        let (status, tone) = self.with(|st| match &st.shared {
+            _ if safe => ("Ефект вимкнено після збою звуку (захист)".to_string(), Tone::Warn),
+            None if !install::is_installed() => ("Аудіоефект не встановлено".to_string(), Tone::Warn),
+            None => ("Служба Sound Booster не запущена".to_string(), Tone::Warn),
             Some(sh) => {
                 let p = sh.params();
                 let hb = p.heartbeat.load(Relaxed);
@@ -630,29 +998,30 @@ impl App {
                 st.last_heartbeat = hb;
                 let last_lock = p.diag[booster_core::diag::LAST_LOCK].load(Relaxed);
                 if running && n > 0 {
-                    format!("Ефект активний ({n} пристр.)")
+                    (format!("Ефект активний · {n} пристр."), Tone::Ok)
                 } else if n > 0 && last_lock != 0 && last_lock & (1 << 16) == 0 {
-                    "Формат пристрою не float — без підсилення".to_string()
+                    ("Формат пристрою не float — без підсилення".to_string(), Tone::Warn)
                 } else if n > 0 {
-                    "Ефект готовий, немає звуку".to_string()
+                    ("Ефект готовий, немає звуку".to_string(), Tone::Idle)
                 } else {
                     use booster_core::diag as d;
                     let c = |i: usize| p.diag[i].load(Relaxed);
                     if c(d::GET_CLASS_OBJECT) == 0 {
-                        "Windows не завантажив ефект".to_string()
+                        ("Windows не завантажив ефект".to_string(), Tone::Warn)
                     } else if c(d::LOCK_CALLS) == 0 && c(d::IN_FORMAT_REJECTS) + c(d::OUT_FORMAT_REJECTS) > 0 {
-                        "Ефект відхилено (формат)".to_string()
+                        ("Ефект відхилено (формат)".to_string(), Tone::Warn)
                     } else if c(d::LOCK_FAILS) > 0 {
-                        "Помилка запуску ефекту".to_string()
+                        ("Помилка запуску ефекту".to_string(), Tone::Warn)
                     } else {
-                        "Очікування звуку…".to_string()
+                        ("Очікування звуку…".to_string(), Tone::Idle)
                     }
                 }
             }
         });
         let changed = self.with(|st| {
-            let c = st.status != status;
+            let c = st.status != status || st.tone != tone;
             st.status = status;
+            st.tone = tone;
             c
         });
         if changed {
@@ -661,54 +1030,56 @@ impl App {
     }
 
     fn update_ui(&self) {
-        let (p, en, mode, status) = self.with(|st| (st.s.boost_percent, st.s.enabled, st.s.mode, st.status.clone()));
+        let (p, en, mode, small, status) =
+            self.with(|st| (st.s.boost_percent, st.s.enabled, st.s.mode, st.s.small_speakers, st.status.clone()));
 
-        let new_icon = icon::make(p, en);
+        let new_icon = crate::icon::make(p, en);
         let mut ic = nwg::Icon::default();
         ic.handle = new_icon.0 as _;
         self.tray.set_icon(&ic);
         let old = self.with(|st| std::mem::replace(&mut st.icon, new_icon));
-        icon::destroy(old);
+        crate::icon::destroy(old);
 
         let state = if en { format!("{p}%") } else { "вимкнено".into() };
         self.tray.set_tip(&short(&format!("{APP}: {state}\n{status}"), 120));
 
         self.mi_enabled.set_checked(en);
+        self.mi_small.set_checked(small);
         for (item, lvl) in self.mi_levels.iter().zip(PRESETS) {
             item.set_checked(lvl == p);
         }
         for (item, m) in self.mi_modes.iter().zip(BoostMode::ALL) {
             item.set_checked(m == mode);
         }
-
-        // у вертикального TrackBar мінімум зверху — інвертуємо;
-        // TBM_SETPOS без NOTIFY, бо nwg::TrackBar::set_pos шле WM_VSCROLL (рекурсія)
-        self.updating.set(true);
-        unsafe {
-            const TBM_SETPOS: u32 = 0x0400 + 5;
-            SendMessageW(hwnd(&self.p_slider.handle), TBM_SETPOS, WPARAM(1), LPARAM((MIN_LEVEL + MAX_LEVEL - p) as isize));
+        invalidate(hwnd(&self.popup.handle));
+        if self.osd.visible() {
+            invalidate(hwnd(&self.osd.handle));
         }
-        self.p_value.set_text(&if en { format!("{p}%") } else { "Вимк.".into() });
-        self.p_enabled.set_check_state(check_state(en));
-        self.p_status.set_text(&short(&status, 34));
-        self.updating.set(false);
     }
 
     fn show_osd(&self, text: &str) {
         if !self.with(|st| st.s.show_osd) {
             return;
         }
-        self.osd_label.set_text(text);
+        self.with(|st| {
+            st.osd_text = text.to_owned();
+            st.osd_until = Some(Instant::now() + Duration::from_millis(1500));
+        });
         let r = work_area(POINT::default(), true);
+        let s = monitor_scale(POINT { x: r.left, y: r.top }, true);
+        let (w, h) = ((OSD_W * s) as i32, (OSD_H * s) as i32);
         unsafe {
-            let h = hwnd(&self.osd.handle);
-            let _ = SetWindowPos(h, HWND_TOPMOST, r.left + (r.right - r.left - 280) / 2, r.bottom - 160, 280, 70, SWP_NOACTIVATE);
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let hw = hwnd(&self.osd.handle);
+            let _ = SetWindowPos(hw, HWND_TOPMOST, self.off(r.left + (r.right - r.left - w) / 2), r.bottom - h - (96.0 * s) as i32, w, h, SWP_NOACTIVATE);
+            let _ = ShowWindow(hw, SW_SHOWNOACTIVATE);
+            invalidate(hw);
         }
-        self.with(|st| st.osd_until = Some(Instant::now() + Duration::from_millis(1500)));
     }
 
     fn register_hotkeys(&self) {
+        if self.preview.get() {
+            return;
+        }
         let h = hwnd(&self.host.handle);
         let specs = self.with(|st| {
             [
@@ -734,6 +1105,13 @@ impl App {
         }
     }
 
+    fn unregister_hotkeys(&self) {
+        let h = hwnd(&self.host.handle);
+        for id in [HK_UP, HK_DOWN, HK_TOGGLE] {
+            hotkeys::unregister(h, id);
+        }
+    }
+
     fn on_hotkey(&self, id: i32) {
         let (p, step, en) = self.with(|st| (st.s.boost_percent, st.s.step, st.s.enabled));
         match id {
@@ -744,9 +1122,9 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ події
+    // ------------------------------------------------------------ події nwg (трей, меню, таймер)
 
-    fn on_event(&self, evt: nwg::Event, data: &nwg::EventData, h: nwg::ControlHandle) {
+    fn on_event(&self, evt: nwg::Event, h: nwg::ControlHandle) {
         use nwg::Event as E;
         match evt {
             E::OnTimerTick if h == self.timer.handle => self.tick(),
@@ -760,6 +1138,8 @@ impl App {
                     self.set_level(PRESETS[i], false);
                 } else if let Some(i) = self.mi_modes.iter().position(|m| m.handle == h) {
                     self.set_mode(BoostMode::ALL[i]);
+                } else if h == self.mi_small.handle {
+                    self.toggle_small_speakers();
                 } else if h == self.mi_settings.handle {
                     self.open_settings();
                 } else if h == self.mi_sound.handle {
@@ -772,28 +1152,6 @@ impl App {
                     self.exit();
                 }
             }
-            E::OnVerticalScroll if h == self.p_slider.handle && !self.updating.get() => {
-                let pos = self.p_slider.pos() as u32;
-                self.set_level(MIN_LEVEL + MAX_LEVEL - pos, false);
-            }
-            E::OnButtonClick => {
-                if h == self.p_enabled.handle && !self.updating.get() {
-                    self.set_enabled(checked(&self.p_enabled), false);
-                } else if h == self.p_settings.handle {
-                    self.popup.set_visible(false);
-                    self.open_settings();
-                } else if h == self.sw_ok.handle {
-                    self.apply_settings();
-                } else if h == self.sw_cancel.handle {
-                    self.sw.set_visible(false);
-                }
-            }
-            E::OnWindowClose if h == self.sw.handle => {
-                if let nwg::EventData::OnWindowClose(d) = data {
-                    d.close(false);
-                }
-                self.sw.set_visible(false);
-            }
             _ => {}
         }
     }
@@ -804,12 +1162,16 @@ impl App {
         }
         let now = Instant::now();
 
-        if self.popup.visible() {
-            let meter = self.with(|st| st.shared.as_ref().map(|s| (s.params().meter_peak.get(), s.params().meter_gr_db.get())));
-            let (pk, gr) = meter.unwrap_or((0.0, 0.0));
-            let db = if pk > 1e-5 { 20.0 * pk.log10() } else { -60.0 };
-            self.p_meter.set_pos(((db + 60.0) * 10.0).clamp(0.0, 600.0) as u32);
-            self.p_gr.set_text(&if gr > 0.1 { format!("Лімітер: −{gr:.1} dB") } else { "Лімітер: —".into() });
+        if self.popup.visible() && !self.preview.get() {
+            let changed = self.with(|st| {
+                let m = st.shared.as_ref().map(|s| (s.params().meter_peak.get(), s.params().meter_gr_db.get())).unwrap_or((0.0, 0.0));
+                let c = m != st.meter;
+                st.meter = m;
+                c
+            });
+            if changed {
+                invalidate(hwnd(&self.popup.handle));
+            }
         }
 
         let (status_due, save_due, osd_due) = self.with(|st| {
@@ -836,7 +1198,7 @@ impl App {
     }
 
     fn toggle_popup(&self) {
-        if self.popup.visible() {
+        if self.popup.visible() && !self.preview.get() {
             self.popup.set_visible(false);
             return;
         }
@@ -848,16 +1210,24 @@ impl App {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let wa = work_area(pt, false);
-            let mut r = RECT::default();
-            let _ = GetWindowRect(h, &mut r);
-            let (w, hgt) = (r.right - r.left, r.bottom - r.top);
-            let x = (pt.x - w / 2).clamp(wa.left + 8, wa.right - w - 8);
-            let y = if pt.y > (wa.top + wa.bottom) / 2 { wa.bottom - hgt - 8 } else { wa.top + 8 };
-            let _ = SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE);
-            self.popup.set_visible(true);
-            let _ = SetForegroundWindow(h);
+            let s = monitor_scale(pt, false);
+            let (w, hgt) = ((POPUP_W * s).round() as i32, (POPUP_H * s).round() as i32);
+            let m = (12.0 * s) as i32;
+            let x = (pt.x - w / 2).clamp(wa.left + m, wa.right - w - m);
+            let y = if pt.y > (wa.top + wa.bottom) / 2 { wa.bottom - hgt - m } else { wa.top + m };
+            let _ = SetWindowPos(h, HWND_TOPMOST, self.off(x), y, w, hgt, SWP_NOACTIVATE);
+            self.with(|st| {
+                st.pv.hover = None;
+                st.pv.pressed = None;
+            });
+            if self.offscreen.get() {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            } else {
+                self.popup.set_visible(true);
+                let _ = SetForegroundWindow(h);
+            }
+            invalidate(h);
         }
-        self.p_slider.set_focus();
     }
 
     fn show_menu(&self) {
@@ -866,6 +1236,282 @@ impl App {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             self.menu.popup(pt.x, pt.y);
+        }
+    }
+
+    // ------------------------------------------------------------ намальовані вікна
+
+    fn window_msg(&self, win: Win, msg: u32, w: usize, l: isize) -> Option<isize> {
+        let h = match win {
+            Win::Popup => hwnd(&self.popup.handle),
+            Win::Settings => hwnd(&self.sw.handle),
+            Win::Osd => hwnd(&self.osd.handle),
+        };
+        match msg {
+            WM_ERASEBKGND_ => Some(1),
+            WM_PAINT_ => {
+                self.paint(win, h);
+                unsafe {
+                    let _ = ValidateRect(h, None);
+                }
+                Some(0)
+            }
+            WM_SIZE_ => {
+                let (cw, ch) = ((l & 0xFFFF) as u32, ((l >> 16) & 0xFFFF) as u32);
+                self.surface(win).borrow_mut().resize(cw, ch);
+                invalidate(h);
+                None
+            }
+            WM_DPICHANGED_ => {
+                let r = unsafe { &*(l as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                Some(0)
+            }
+            WM_ACTIVATE_ if win == Win::Popup && (w & 0xFFFF) == 0 && !self.preview.get() => {
+                // спливаюче вікно ховається, щойно втрачає фокус
+                self.popup.set_visible(false);
+                if let Ok(mut st) = self.st.try_borrow_mut() {
+                    if let Some(st) = st.as_mut() {
+                        st.popup_hidden_at = Instant::now();
+                        st.dragging = false;
+                    }
+                }
+                None
+            }
+            WM_CLOSE_ if win == Win::Settings => {
+                self.close_settings();
+                Some(0)
+            }
+            _ if win == Win::Osd => None,
+            WM_MOUSEMOVE_ => {
+                let (x, y) = mouse_dip(h, l);
+                let dragging = self.with(|st| {
+                    track_leave(h, self.view(st, win));
+                    st.dragging
+                });
+                if dragging && win == Win::Popup {
+                    self.set_level(level_from_x(x), false);
+                } else {
+                    let changed = self.with(|st| {
+                        let v = self.view(st, win);
+                        let hit = v.hit(x, y);
+                        let c = hit != v.hover;
+                        v.hover = hit;
+                        c
+                    });
+                    if changed {
+                        invalidate(h);
+                    }
+                }
+                Some(0)
+            }
+            WM_MOUSELEAVE_ => {
+                self.with(|st| {
+                    let v = self.view(st, win);
+                    v.hover = None;
+                    v.tracking = false;
+                });
+                invalidate(h);
+                Some(0)
+            }
+            WM_LBUTTONDOWN_ => {
+                let (x, y) = mouse_dip(h, l);
+                let hit = self.with(|st| {
+                    let hit = self.view(st, win).hit(x, y);
+                    self.view(st, win).pressed = hit;
+                    hit
+                });
+                if win == Win::Popup && hit == Some(Hit::Slider) {
+                    self.with(|st| st.dragging = true);
+                    unsafe {
+                        SetCapture(h);
+                    }
+                    self.set_level(level_from_x(x), false);
+                }
+                if win == Win::Settings && !matches!(hit, Some(Hit::Hotkey(_))) {
+                    self.with(|st| st.draft.capture = None);
+                    invalidate(h);
+                }
+                Some(0)
+            }
+            WM_LBUTTONUP_ => {
+                let (x, y) = mouse_dip(h, l);
+                let was_drag = self.with(|st| std::mem::replace(&mut st.dragging, false));
+                if was_drag {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    invalidate(h);
+                    return Some(0);
+                }
+                let (hit, pressed) = self.with(|st| {
+                    let v = self.view(st, win);
+                    (v.hit(x, y), v.pressed.take())
+                });
+                if let Some(hit) = hit.filter(|h| Some(*h) == pressed) {
+                    self.click(hit);
+                }
+                Some(0)
+            }
+            WM_CAPTURECHANGED_ => {
+                self.with(|st| st.dragging = false);
+                None
+            }
+            WM_MOUSEWHEEL_ if win == Win::Popup => {
+                let delta = ((w >> 16) & 0xFFFF) as i16;
+                let p = self.with(|st| st.s.boost_percent);
+                self.set_level(if delta > 0 { p + 10 } else { p.saturating_sub(10) }, false);
+                Some(0)
+            }
+            WM_KEYDOWN_ | WM_SYSKEYDOWN_ => self.key(win, w as u32, true),
+            WM_KEYUP_ | WM_SYSKEYUP_ => self.key(win, w as u32, false),
+            WM_CHAR_ | WM_SYSCHAR_ if win == Win::Settings && self.with(|st| st.draft.capture.is_some()) => Some(0),
+            _ => None,
+        }
+    }
+
+    fn view<'a>(&self, st: &'a mut State, win: Win) -> &'a mut View {
+        match win {
+            Win::Popup => &mut st.pv,
+            Win::Settings => &mut st.sv,
+            Win::Osd => &mut st.ov,
+        }
+    }
+
+    fn surface(&self, win: Win) -> &RefCell<gfx::Surface> {
+        match win {
+            Win::Popup => &self.surf_popup,
+            Win::Settings => &self.surf_sw,
+            Win::Osd => &self.surf_osd,
+        }
+    }
+
+    fn paint(&self, win: Win, h: HWND) {
+        let dpi = 96.0 * scale_of(h);
+        let mut surf = self.surface(win).borrow_mut();
+        self.with(|st| {
+            let theme = st.theme;
+            let mut regions = Vec::new();
+            surf.paint(h, dpi, &theme, |c| match win {
+                Win::Popup => paint_popup(c, st, &mut regions),
+                Win::Settings => paint_settings(c, st, &mut regions),
+                Win::Osd => paint_osd(c, st),
+            });
+            self.view(st, win).regions = regions;
+        });
+    }
+
+    fn click(&self, hit: Hit) {
+        match hit {
+            Hit::Enabled => {
+                let en = self.with(|st| st.s.enabled);
+                self.set_enabled(!en, false);
+            }
+            Hit::Preset(i) => self.set_level(POPUP_PRESETS[i], false),
+            Hit::Mode(i) => self.set_mode(BoostMode::ALL[i]),
+            Hit::SmallSpeakers => self.toggle_small_speakers(),
+            Hit::Settings => {
+                self.popup.set_visible(false);
+                self.open_settings();
+            }
+            Hit::Sound => {
+                self.popup.set_visible(false);
+                shell_open("control.exe", Some("mmsys.cpl"));
+            }
+            Hit::Slider => {}
+            Hit::Autostart | Hit::Osd | Hit::StepDown | Hit::StepUp | Hit::Hotkey(_) | Hit::HotkeyClear(_) => {
+                self.with(|st| {
+                    let d = &mut st.draft;
+                    d.error = None;
+                    match hit {
+                        Hit::Autostart => d.s.start_with_windows = !d.s.start_with_windows,
+                        Hit::Osd => d.s.show_osd = !d.s.show_osd,
+                        Hit::StepDown => d.s.step = if d.s.step <= 5 { d.s.step.saturating_sub(1).max(1) } else { d.s.step - 5 },
+                        Hit::StepUp => d.s.step = if d.s.step < 5 { d.s.step + 1 } else { (d.s.step + 5).min(100) },
+                        Hit::Hotkey(i) => {
+                            d.capture = Some(i);
+                            d.capture_mods = 0;
+                        }
+                        Hit::HotkeyClear(i) => *hotkey_mut(&mut d.s, i) = String::new(),
+                        _ => {}
+                    }
+                });
+                invalidate(hwnd(&self.sw.handle));
+            }
+            Hit::Save => self.apply_settings(),
+            Hit::Cancel => self.close_settings(),
+        }
+    }
+
+    fn key(&self, win: Win, vk: u32, down: bool) -> Option<isize> {
+        match win {
+            Win::Popup if down => {
+                let p = self.with(|st| st.s.boost_percent);
+                match vk {
+                    0x25 | 0x28 => self.set_level(p.saturating_sub(10), false), // ← ↓
+                    0x26 | 0x27 => self.set_level(p + 10, false),               // ↑ →
+                    0x21 => self.set_level(p + 100, false),                     // PageUp
+                    0x22 => self.set_level(p.saturating_sub(100), false),       // PageDown
+                    0x24 => self.set_level(MIN_LEVEL, false),                   // Home
+                    0x23 => self.set_level(MAX_LEVEL, false),                   // End
+                    0x20 => {
+                        let en = self.with(|st| st.s.enabled);
+                        self.set_enabled(!en, false);
+                    }
+                    0x1B => self.popup.set_visible(false),
+                    _ => return None,
+                }
+                Some(0)
+            }
+            Win::Settings => {
+                let capture = self.with(|st| st.draft.capture);
+                let Some(i) = capture else {
+                    if down && vk == 0x1B {
+                        self.close_settings();
+                        return Some(0);
+                    }
+                    if down && vk == 0x0D {
+                        self.apply_settings();
+                        return Some(0);
+                    }
+                    return None;
+                };
+                let is_mod = matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
+                let mods = current_mods();
+                self.with(|st| {
+                    let d = &mut st.draft;
+                    d.capture_mods = mods;
+                    if !down || is_mod {
+                        return;
+                    }
+                    match vk {
+                        0x1B if mods == 0 => d.capture = None,
+                        0x08 | 0x2E if mods == 0 => {
+                            *hotkey_mut(&mut d.s, i) = String::new();
+                            d.capture = None;
+                        }
+                        _ => {
+                            let standalone = matches!(vk, 0x70..=0x87 | 0xAD..=0xAF | 0x13 | 0x91);
+                            match hotkeys::format(mods, vk) {
+                                Some(_) if mods == 0 && !standalone => {
+                                    d.error = Some("Додайте Ctrl, Alt, Shift або Win (без них — лише F1–F24).".into())
+                                }
+                                Some(spec) => {
+                                    *hotkey_mut(&mut d.s, i) = spec;
+                                    d.capture = None;
+                                    d.error = None;
+                                }
+                                None => d.error = Some("Ця клавіша не підтримується.".into()),
+                            }
+                        }
+                    }
+                });
+                invalidate(hwnd(&self.sw.handle));
+                Some(0)
+            }
+            _ => None,
         }
     }
 
@@ -896,62 +1542,73 @@ impl App {
     // ------------------------------------------------------------ налаштування
 
     fn open_settings(&self) {
-        let s = self.with(|st| st.s.clone());
-        self.sw_mode.set_selection(BoostMode::ALL.iter().position(|m| *m == s.mode));
-        self.sw_step.set_text(&s.step.to_string());
-        self.sw_hk_up.set_text(&s.hotkey_up);
-        self.sw_hk_down.set_text(&s.hotkey_down);
-        self.sw_hk_toggle.set_text(&s.hotkey_toggle);
-        self.sw_autostart.set_check_state(check_state(s.start_with_windows));
-        self.sw_osd.set_check_state(check_state(s.show_osd));
-        self.sw.set_visible(true);
-        unsafe {
-            let _ = SetForegroundWindow(hwnd(&self.sw.handle));
+        // поки вікно відкрите, глобальні клавіші вимкнені — інакше їх не можна «записати» в поле
+        self.unregister_hotkeys();
+        self.with(|st| {
+            st.draft = Draft { s: st.s.clone(), capture: None, capture_mods: 0, error: None };
+            st.sv.hover = None;
+        });
+        if !self.sw.visible() {
+            unsafe {
+                let h = hwnd(&self.sw.handle);
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let wa = work_area(pt, false);
+                let s = monitor_scale(pt, false);
+                let style = WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32);
+                let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+                let mut r = RECT { left: 0, top: 0, right: (SW_W * s).round() as i32, bottom: (SW_H * s).round() as i32 };
+                let _ = AdjustWindowRectExForDpi(&mut r, style, false, ex, (96.0 * s) as u32);
+                let (w, hgt) = (r.right - r.left, r.bottom - r.top);
+                let x = wa.left + (wa.right - wa.left - w) / 2;
+                let y = wa.top + (wa.bottom - wa.top - hgt) / 2;
+                let _ = SetWindowPos(h, None, self.off(x), y.max(wa.top), w, hgt, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
+        unsafe {
+            if self.offscreen.get() {
+                let _ = ShowWindow(hwnd(&self.sw.handle), SW_SHOWNOACTIVATE);
+            } else {
+                self.sw.set_visible(true);
+                let _ = SetForegroundWindow(hwnd(&self.sw.handle));
+            }
+        }
+        invalidate(hwnd(&self.sw.handle));
     }
 
-    fn settings_error(&self, msg: &str) {
-        self.busy.set(true);
-        nwg::modal_error_message(&self.sw, APP, msg);
-        self.busy.set(false);
+    fn close_settings(&self) {
+        self.with(|st| st.draft.capture = None);
+        self.sw.set_visible(false);
+        self.register_hotkeys();
     }
 
     fn apply_settings(&self) {
-        for t in [&self.sw_hk_up, &self.sw_hk_down, &self.sw_hk_toggle] {
-            let v = t.text();
-            if !v.trim().is_empty() && hotkeys::parse(&v).is_none() {
-                return self.settings_error(&format!("Неправильна комбінація клавіш: «{v}»"));
+        let draft = self.with(|st| st.draft.s.clone());
+        let keys = [&draft.hotkey_up, &draft.hotkey_down, &draft.hotkey_toggle];
+        for (i, a) in keys.iter().enumerate() {
+            if !a.is_empty() && keys[i + 1..].iter().any(|b| b.eq_ignore_ascii_case(a)) {
+                self.with(|st| st.draft.error = Some(format!("Комбінація «{a}» задана двічі.")));
+                invalidate(hwnd(&self.sw.handle));
+                return;
             }
         }
-        let Some(step) = self.sw_step.text().trim().parse::<u32>().ok().filter(|v| (1..=100).contains(v)) else {
-            return self.settings_error("Крок має бути від 1 до 100.");
-        };
-        let mode = self.sw_mode.selection().map(|i| BoostMode::ALL[i]);
-        let autostart = checked(&self.sw_autostart);
-        let show_osd = checked(&self.sw_osd);
-        let (up, down, toggle) = (
-            self.sw_hk_up.text().trim().to_owned(),
-            self.sw_hk_down.text().trim().to_owned(),
-            self.sw_hk_toggle.text().trim().to_owned(),
-        );
         self.with(|st| {
             let s = &mut st.s;
-            if let Some(m) = mode {
-                s.mode = m;
-            }
-            s.step = step;
-            s.hotkey_up = up;
-            s.hotkey_down = down;
-            s.hotkey_toggle = toggle;
-            s.start_with_windows = autostart;
-            s.show_osd = show_osd;
+            s.step = draft.step;
+            s.hotkey_up = draft.hotkey_up.clone();
+            s.hotkey_down = draft.hotkey_down.clone();
+            s.hotkey_toggle = draft.hotkey_toggle.clone();
+            s.start_with_windows = draft.start_with_windows;
+            s.show_osd = draft.show_osd;
             s.save();
         });
-        self.sw.set_visible(false);
-        if let Err(e) = settings::apply_autostart(autostart) {
-            self.settings_error(&format!("Не вдалося змінити автозапуск: {e}"));
+        self.close_settings();
+        if self.preview.get() {
+            return;
         }
-        self.register_hotkeys();
+        if let Err(e) = settings::apply_autostart(draft.start_with_windows) {
+            self.tray.show(&format!("Не вдалося змінити автозапуск: {e}"), Some(APP), Some(nwg::TrayNotificationFlags::WARNING_ICON), None);
+        }
         self.push_params();
         self.update_ui();
     }
@@ -966,10 +1623,7 @@ impl App {
         // як в оригіналі: програму закрито — звук повертається до звичайного рівня
         self.push_params();
         self.with(|st| st.s.save());
-        let h = hwnd(&self.host.handle);
-        for id in [HK_UP, HK_DOWN, HK_TOGGLE] {
-            hotkeys::unregister(h, id);
-        }
+        self.unregister_hotkeys();
         self.tray.set_visibility(false);
     }
 
@@ -979,10 +1633,39 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Win {
+    Popup,
+    Settings,
+    Osd,
+}
+
+fn hotkey_mut(s: &mut Settings, i: usize) -> &mut String {
+    match i {
+        0 => &mut s.hotkey_up,
+        1 => &mut s.hotkey_down,
+        _ => &mut s.hotkey_toggle,
+    }
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         if let Some(st) = self.st.get_mut() {
-            icon::destroy(st.icon);
+            crate::icon::destroy(st.icon);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_maps_ends_and_steps() {
+        assert_eq!(level_from_x(0.0), MIN_LEVEL);
+        assert_eq!(level_from_x(POPUP_W), MAX_LEVEL);
+        let mid = SLIDER.x + SLIDER.w / 2.0;
+        assert_eq!(level_from_x(mid), 550);
+        assert_eq!(level_from_x(mid + 1.0) % 10, 0);
     }
 }

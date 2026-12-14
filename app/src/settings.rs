@@ -1,6 +1,10 @@
 use booster_core::dsp::BoostMode;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Режим перегляду інтерфейсу (`--preview`): нічого не записуємо на диск.
+pub static READ_ONLY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,6 +53,9 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        if READ_ONLY.load(Ordering::Relaxed) {
+            return;
+        }
         let p = path();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);

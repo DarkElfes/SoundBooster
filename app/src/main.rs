@@ -2,6 +2,7 @@
 
 extern crate native_windows_gui as nwg;
 
+mod gfx;
 mod hotkeys;
 mod icon;
 mod install;
@@ -71,7 +72,12 @@ fn main() {
         return;
     }
 
-    let Some(_mutex) = single_instance(has("--after-install")) else { return };
+    // --preview: показати вікна без жодних змін у системі (розробка інтерфейсу)
+    let preview = has("--preview") || has("--preview-offscreen");
+    let _mutex = if preview { None } else { Some(single_instance(has("--after-install"))) };
+    if matches!(_mutex, Some(None)) {
+        return;
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -81,7 +87,7 @@ fn main() {
         let _ = nwg::Font::set_global_default(Some(font));
     }
 
-    let app = ui::App::build().expect("Не вдалося створити вікна");
+    let app = ui::App::build(preview, has("--preview-offscreen")).expect("Не вдалося створити вікна");
     if app.should_quit() {
         return;
     }

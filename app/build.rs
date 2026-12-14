@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        // Common Controls v6 (сучасний вигляд контролів)
-        embed_manifest(new_manifest("SoundBooster").dpi_awareness(DpiAwareness::Unaware))
+        // Common Controls v6 + Per-Monitor DPI v2: вікна намальовані через Direct2D і масштабуються самі
+        embed_manifest(new_manifest("SoundBooster").dpi_awareness(DpiAwareness::PerMonitorV2))
             .expect("unable to embed manifest");
     }
 
